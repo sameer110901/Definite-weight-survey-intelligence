@@ -19,6 +19,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import type { NavSection } from '../types/domain';
 import { HelpModal } from './HelpModal';
+import { StorageStatusBadge } from './StorageStatusBadge';
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -198,6 +199,9 @@ export const Layout: React.FC<{
             </div>
 
             <div className="flex items-center gap-3">
+              <div className="hidden md:flex">
+                <StorageStatusBadge compact onClick={() => onNavigate('settings')} />
+              </div>
               <div className="hidden items-center gap-2 sm:flex">
                 <label htmlFor="global-survey-selector" className="text-xs text-[#64748B] whitespace-nowrap">
                   Active Survey:
@@ -229,8 +233,11 @@ export const Layout: React.FC<{
             </div>
           </div>
 
-          <div className="mt-1 text-[11px] font-medium text-[#D98B20] xl:hidden">
-            DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS
+          <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-[#D98B20] xl:hidden">
+            <span>DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS</span>
+            <span className="md:hidden">
+              <StorageStatusBadge compact onClick={() => onNavigate('settings')} />
+            </span>
           </div>
         </header>
 

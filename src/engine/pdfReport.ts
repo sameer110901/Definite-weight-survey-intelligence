@@ -262,8 +262,15 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
     eligibilityBasis === 'survey' ? 'Survey-Eligible Records' : 'Descriptive-Eligible Records'
   );
   addKeyValueRow('Confidence Level:', `${confidenceLevel}%`);
+  addKeyValueRow('Calculation Mode:', bundle.calculationModeLabel);
+  addKeyValueRow('SE / CI Method:', stats.confidenceInterval.clusterAssessment?.inferenceMethod || 'Unadjusted (assumes independent observations)');
   addKeyValueRow('Methodology Profile:', `${methodologySnapshot.profileName} (${reportMeta.methodologyVersion})`);
   addKeyValueRow('Regulatory Source:', methodologySnapshot.regulatorySource);
+  addKeyValueRow('Regulatory Edition:', bundle.regulatoryProvenance.regulatoryEdition);
+  addKeyValueRow(
+    'Weighing Units:',
+    `${bundle.weighingUnitSummary.totalWeighingUnits} units / ${bundle.weighingUnitSummary.totalPeopleRepresented} people (${bundle.weighingUnitSummary.pairedAdultInfantUnits} paired adult+infant, ${bundle.weighingUnitSummary.legacyStandaloneInfantUnits} legacy infant review)`
+  );
   addKeyValueRow('Telemetry Provenance:', evidencePackage.telemetry.provenance);
   addKeyValueRow('Package Readiness Tier:', evidencePackage.readinessTier);
   addKeyValueRow('Authority Review Status:', evidencePackage.authorityStatusNotice);

@@ -1,4 +1,5 @@
 import type {
+  CalculationMode,
   MeasurementEligibilityResult,
   MethodologyConfig,
   PassengerCategory,
@@ -20,9 +21,47 @@ export interface StatisticalSampleSizeOutput {
   z: number;
 }
 
+export const EASA_REGULATORY_CONSTANTS = {
+  confidenceLevel: 95 as const,
+  zCritical: 1.96,
+  allAdultRelativeAccuracy: 0.01,
+  genderRelativeAccuracy: 0.02,
+  largeAircraftSeatThreshold: 40,
+  largeAircraftMinSample: 2000,
+  smallAircraftSeatMultiplier: 50,
+  regulatoryEdition: 'EASA Easy Access Rules for Air Operations — Revision 24 (March 2026)',
+  regulatoryRefs: 'AMC2 CAT.POL.MAB.100(e), GM2 CAT.POL.MAB.100(e), GM3 CAT.POL.MAB.100(e)',
+} as const;
+
+export function getCalculationModeLabel(mode?: CalculationMode): string {
+  switch (mode) {
+    case 'descriptive_general':
+      return 'General Descriptive Statistical Analysis';
+    case 'sensitivity_internal':
+      return 'Internal Sensitivity Analysis (Non-Regulatory)';
+    case 'easa_regulatory':
+    default:
+      return 'EASA Regulatory Calculation Mode (95% CI locked)';
+  }
+}
+
+export function resolveEffectiveConfidenceLevel(
+  requestedLevel: 90 | 95 | 98 | 99,
+  mode: CalculationMode = 'easa_regulatory'
+): 90 | 95 | 98 | 99 {
+  if (mode === 'easa_regulatory') {
+    return 95;
+  }
+  return requestedLevel;
+}
+
 export interface SamplingCalculationResult {
   valid: boolean;
   validationErrors: string[];
+  regulatoryWarnings: string[];
+  calculationMode: CalculationMode;
+  calculationModeLabel: string;
+  effectiveConfidenceLevel: 90 | 95 | 98 | 99;
   zValue: number;
   regulatoryMinimum: number;
   regulatoryFormulaText: string;
@@ -43,6 +82,12 @@ export interface SamplingCalculationResult {
   baggageRequiredSample: number | null;
   allocationAlerts: string[];
   assumptions: string[];
+  formulaTrace: {
+    regulatorySourceRef: string;
+    allAdultFormula: string;
+    maleFormula: string | null;
+    femaleFormula: string | null;
+  };
 }
 
 export function getZCriticalValue(confidenceLevel: 90 | 95 | 98 | 99): number {
@@ -204,13 +249,44 @@ export function evaluateSamplingPlan(
   plan: SamplingPlan,
   methodology: MethodologyConfig
 ): SamplingCalculationResult {
+  const calculationMode: CalculationMode =
+    plan.calculationMode || methodology.calculationMode || 'easa_regulatory';
+  const calculationModeLabel = getCalculationModeLabel(calculationMode);
+  const effectiveConfidenceLevel = resolveEffectiveConfidenceLevel(
+    plan.confidenceLevel,
+    calculationMode
+  );
+
   const validationErrors = validateSamplingPlanInputs(plan);
+  const regulatoryWarnings: string[] = [];
+
+  if (calculationMode === 'easa_regulatory') {
+    if (plan.confidenceLevel !== 95) {
+      validationErrors.push(
+        `EASA regulatory calculation mode requires 95% confidence (z = 1.96 per GM2 CAT.POL.MAB.100(e)); received ${plan.confidenceLevel}%. Switch to Internal Sensitivity Analysis to evaluate non-95% intervals.`
+      );
+    }
+    if (plan.targetRelativeAccuracy > EASA_REGULATORY_CONSTANTS.allAdultRelativeAccuracy + 1e-9) {
+      regulatoryWarnings.push(
+        `All-Adult relative accuracy target (${(plan.targetRelativeAccuracy * 100).toFixed(2)}%) exceeds the EASA AMC2 CAT.POL.MAB.100(e) target of 1.00%.`
+      );
+    }
+    if (
+      plan.includeSeparateGenderTargets &&
+      plan.genderRelativeAccuracy > EASA_REGULATORY_CONSTANTS.genderRelativeAccuracy + 1e-9
+    ) {
+      regulatoryWarnings.push(
+        `Separate Male/Female relative accuracy target (${(plan.genderRelativeAccuracy * 100).toFixed(2)}%) exceeds the EASA AMC2 CAT.POL.MAB.100(e) target of 2.00%.`
+      );
+    }
+  }
+
   const reg = calculateRegulatoryMinimum(plan.seatingCapacity, methodology);
 
   const allAdultCalc = calculateStatisticalSampleSize(
     plan.estimatedMeanKg,
     plan.estimatedStdDevKg,
-    plan.confidenceLevel,
+    effectiveConfidenceLevel,
     plan.targetRelativeAccuracy
   );
 
@@ -222,18 +298,20 @@ export function evaluateSamplingPlan(
   let femaleAbsoluteMarginKg: number | null = null;
   let femaleStatisticalSample: number | null = null;
   let separateGenderSumSample: number | null = null;
+  let maleFormula: string | null = null;
+  let femaleFormula: string | null = null;
 
   if (plan.includeSeparateGenderTargets) {
     const maleCalc = calculateStatisticalSampleSize(
       plan.maleEstimatedMeanKg,
       plan.maleEstimatedStdDevKg,
-      plan.confidenceLevel,
+      effectiveConfidenceLevel,
       plan.genderRelativeAccuracy
     );
     const femaleCalc = calculateStatisticalSampleSize(
       plan.femaleEstimatedMeanKg,
       plan.femaleEstimatedStdDevKg,
-      plan.confidenceLevel,
+      effectiveConfidenceLevel,
       plan.genderRelativeAccuracy
     );
     maleAbsoluteMarginKg = maleCalc.absoluteMarginKg;
@@ -243,6 +321,12 @@ export function evaluateSamplingPlan(
     if (maleCalc.nCeil !== null && femaleCalc.nCeil !== null) {
       // Mutually exclusive sex-stratified adult cohorts (Male + Female)
       separateGenderSumSample = maleCalc.nCeil + femaleCalc.nCeil;
+    }
+    if (maleCalc.nCeil !== null && maleCalc.absoluteMarginKg !== null) {
+      maleFormula = `ceil((${maleCalc.z} × ${plan.maleEstimatedStdDevKg} / (${plan.genderRelativeAccuracy} × ${plan.maleEstimatedMeanKg}))²) = ${maleCalc.nCeil}`;
+    }
+    if (femaleCalc.nCeil !== null && femaleCalc.absoluteMarginKg !== null) {
+      femaleFormula = `ceil((${femaleCalc.z} × ${plan.femaleEstimatedStdDevKg} / (${plan.genderRelativeAccuracy} × ${plan.femaleEstimatedMeanKg}))²) = ${femaleCalc.nCeil}`;
     }
   }
 
@@ -277,11 +361,10 @@ export function evaluateSamplingPlan(
       : 1;
   const estimatedFlightsNeeded = Math.ceil(finalRequiredSample / safePaxPerFlight);
 
-  // Checked baggage separate calculation
   const bagCalc = calculateStatisticalSampleSize(
     plan.baggageEstimatedMeanKg,
     plan.baggageEstimatedStdDevKg,
-    plan.confidenceLevel,
+    effectiveConfidenceLevel,
     plan.baggageTargetRelAccuracy
   );
   const baggageRequiredSample =
@@ -295,17 +378,28 @@ export function evaluateSamplingPlan(
   );
 
   const assumptions = [
+    `Calculation mode: ${calculationModeLabel}.`,
+    `Regulatory source: ${EASA_REGULATORY_CONSTANTS.regulatoryEdition} (${EASA_REGULATORY_CONSTANTS.regulatoryRefs}).`,
     `Planning approximation assumes simple random / independent observations: n = ceil((z × s / E)²), where E = r × estimated mean.`,
-    `Confidence level ${plan.confidenceLevel}% corresponds to normal critical value z = ${allAdultCalc.z.toFixed(4)}.`,
+    `Effective confidence level ${effectiveConfidenceLevel}% corresponds to normal critical value z = ${allAdultCalc.z.toFixed(4)}.`,
     `If passengers are sampled in flight clusters rather than independently, intra-flight correlation may increase the required sample size.`,
     `All-Adult total is never added to Male + Female subgroup targets because Male and Female passengers are subsets of the adult population.`,
     `Separate Male and Female targets are assessed independently using actual survey-eligible Male and Female observations.`,
     `Numerical sample calculations support survey design only and do not establish regulatory approval or representativeness on their own.`,
   ];
 
+  const allAdultFormula =
+    allAdultCalc.nCeil !== null
+      ? `ceil((${allAdultCalc.z} × ${plan.estimatedStdDevKg} / (${plan.targetRelativeAccuracy} × ${plan.estimatedMeanKg}))²) = ${allAdultCalc.nCeil}`
+      : 'Statistical inputs invalid or incomplete';
+
   return {
     valid: validationErrors.length === 0,
     validationErrors,
+    regulatoryWarnings,
+    calculationMode,
+    calculationModeLabel,
+    effectiveConfidenceLevel,
     zValue: allAdultCalc.z,
     regulatoryMinimum: reg.minimum,
     regulatoryFormulaText: reg.formulaText,
@@ -326,6 +420,12 @@ export function evaluateSamplingPlan(
     baggageRequiredSample,
     allocationAlerts,
     assumptions,
+    formulaTrace: {
+      regulatorySourceRef: `${EASA_REGULATORY_CONSTANTS.regulatoryEdition} · ${EASA_REGULATORY_CONSTANTS.regulatoryRefs}`,
+      allAdultFormula,
+      maleFormula,
+      femaleFormula,
+    },
   };
 }
 

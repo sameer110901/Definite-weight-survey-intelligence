@@ -2,6 +2,7 @@ import type {
   AnalysisPopulation,
   BaggageMeasurement,
   CategoryBreakdownRow,
+  ClusterAssessment,
   ConfidenceIntervalResult,
   DataQualitySummary,
   Direction,
@@ -11,6 +12,8 @@ import type {
   RepresentativenessReviewState,
   RouteComparisonRow,
   SamplingPlan,
+  SamplingProbabilityDisclosure,
+  SamplingSelectionMethod,
   Season,
   StatisticalAnalysis,
   Survey,
@@ -76,6 +79,148 @@ function quantileSorted(sorted: number[], p: number): number {
   if (lo === hi) return sorted[lo];
   const weight = idx - lo;
   return sorted[lo] * (1 - weight) + sorted[hi] * weight;
+}
+
+export function buildClusterAssessment(
+  rows: { flightNumber?: string }[],
+  fallbackDistinctFlights?: number
+): ClusterAssessment {
+  const observationCount = rows.length;
+  if (observationCount === 0) {
+    return {
+      distinctFlightCount: fallbackDistinctFlights ?? 0,
+      observationCount: 0,
+      meanObservationsPerFlight: 0,
+      maxFlightSharePct: 0,
+      maxFlightNumber: null,
+      concentrationLevel: 'None',
+      inferenceMethod: 'Unadjusted (assumes independent observations)',
+      clusterAdjustedComputed: false,
+      limitations: ['No eligible observations available to assess flight-level clustering.'],
+    };
+  }
+
+  const byFlight = new Map<string, number>();
+  let missingFlightRef = 0;
+  for (const r of rows) {
+    const flt = r.flightNumber?.trim();
+    if (!flt) {
+      missingFlightRef++;
+    } else {
+      byFlight.set(flt, (byFlight.get(flt) || 0) + 1);
+    }
+  }
+
+  const distinctFlightCount = byFlight.size > 0 ? byFlight.size : fallbackDistinctFlights ?? 0;
+  let maxFlightNumber: string | null = null;
+  let maxFlightCount = 0;
+  for (const [flt, count] of byFlight.entries()) {
+    if (count > maxFlightCount) {
+      maxFlightCount = count;
+      maxFlightNumber = flt;
+    }
+  }
+
+  const maxFlightSharePct =
+    observationCount > 0 && maxFlightCount > 0 ? (maxFlightCount / observationCount) * 100 : 0;
+  const meanObservationsPerFlight =
+    distinctFlightCount > 0 ? observationCount / distinctFlightCount : observationCount;
+
+  let concentrationLevel: ClusterAssessment['concentrationLevel'] = 'Low';
+  if (distinctFlightCount <= 1) concentrationLevel = 'Single Flight';
+  else if (maxFlightSharePct >= 40 || (distinctFlightCount < 5 && observationCount >= 30)) {
+    concentrationLevel = 'High';
+  } else if (maxFlightSharePct >= 20 || distinctFlightCount < 10) {
+    concentrationLevel = 'Moderate';
+  }
+
+  const limitations: string[] = [
+    'Standard error (SE = SD / √n) and Student’s t confidence interval are UNADJUSTED and assume independent observations; no cluster-adjusted confidence interval has been computed.',
+  ];
+  if (distinctFlightCount <= 1 && observationCount > 1) {
+    limitations.push(
+      `All ${observationCount} observation(s) originate from ${distinctFlightCount === 0 ? 'unassigned' : 'a single'} flight; flight-level clustering prevents claiming general fleet representativeness from sample size alone.`
+    );
+  } else if (concentrationLevel === 'High') {
+    limitations.push(
+      `High flight concentration detected across ${distinctFlightCount} distinct flights${maxFlightNumber ? ` (${maxFlightNumber} holds ${maxFlightSharePct.toFixed(1)}% of observations)` : ''}.`
+    );
+  } else if (observationCount > distinctFlightCount && distinctFlightCount > 0) {
+    limitations.push(
+      `${observationCount} observations span ${distinctFlightCount} distinct flights (avg ${meanObservationsPerFlight.toFixed(1)} obs/flight); intra-flight correlation should be reviewed externally.`
+    );
+  }
+  if (missingFlightRef > 0) {
+    limitations.push(`${missingFlightRef} observation(s) lack a flight number reference.`);
+  }
+
+  return {
+    distinctFlightCount,
+    observationCount,
+    meanObservationsPerFlight,
+    maxFlightSharePct,
+    maxFlightNumber,
+    concentrationLevel,
+    inferenceMethod: 'Unadjusted (assumes independent observations)',
+    clusterAdjustedComputed: false,
+    limitations,
+  };
+}
+
+export function assessSamplingProbabilityDisclosure(
+  measurements: PassengerMeasurement[]
+): SamplingProbabilityDisclosure {
+  const byMethod: Record<SamplingSelectionMethod, number> = {
+    simple_random: 0,
+    systematic_interval: 0,
+    stratified: 0,
+    convenience: 0,
+    all_passengers: 0,
+    unknown: 0,
+  };
+  let knownProbabilityCount = 0;
+  let unavailableProbabilityCount = 0;
+
+  for (const m of measurements) {
+    const method: SamplingSelectionMethod = m.selectionMethod || 'unknown';
+    byMethod[method] = (byMethod[method] || 0) + 1;
+    if (
+      typeof m.selectionProbability === 'number' &&
+      Number.isFinite(m.selectionProbability) &&
+      m.selectionProbability > 0 &&
+      m.selectionProbability <= 1
+    ) {
+      knownProbabilityCount++;
+    } else {
+      unavailableProbabilityCount++;
+    }
+  }
+
+  const classifiedAsSimpleRandom =
+    measurements.length > 0 &&
+    byMethod.simple_random === measurements.length &&
+    unavailableProbabilityCount === 0;
+
+  let disclosureNote = '';
+  if (measurements.length === 0) {
+    disclosureNote = 'No measurements available to assess inclusion probabilities.';
+  } else if (classifiedAsSimpleRandom) {
+    disclosureNote =
+      'All measurements record simple random selection with known inclusion probabilities.';
+  } else if (knownProbabilityCount === 0) {
+    disclosureNote =
+      'Selection/inclusion probabilities are unavailable for this dataset. Observations are NOT classified as a simple random sample and no probability weights are applied.';
+  } else {
+    disclosureNote = `Inclusion probabilities are recorded for ${knownProbabilityCount} of ${measurements.length} observation(s); ${unavailableProbabilityCount} observation(s) have unavailable probability metadata. No unvalidated statistical weights are applied.`;
+  }
+
+  return {
+    knownProbabilityCount,
+    unavailableProbabilityCount,
+    byMethod,
+    classifiedAsSimpleRandom,
+    disclosureNote,
+  };
 }
 
 export function computeStatisticsFromValues(
@@ -186,6 +331,10 @@ export function computeStatisticsFromValues(
     upperBound: marginOfError !== null ? mean + marginOfError : null,
     clusterWarning: flightClusterCount > 0 && n > flightClusterCount,
     flightClusterCount,
+    clusterAssessment: buildClusterAssessment(
+      Array.from({ length: n }, () => ({})),
+      flightClusterCount
+    ),
   };
 
   // Histogram bins
@@ -283,12 +432,14 @@ export function analyzePassengerMeasurements(
 ): StatisticalAnalysis {
   const eligible = filterEligiblePassengerRows(measurements, options);
   const flights = new Set(eligible.map((m) => m.flightNumber).filter(Boolean));
-  return computeStatisticsFromValues(
+  const stats = computeStatisticsFromValues(
     eligible.map((m) => m.measuredMassKg),
     confidenceLevel,
     flights.size,
     binWidth
   );
+  stats.confidenceInterval.clusterAssessment = buildClusterAssessment(eligible, flights.size);
+  return stats;
 }
 
 export function analyzeBaggageMeasurements(

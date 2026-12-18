@@ -1,0 +1,424 @@
+import type { AppState } from '../types/domain';
+
+export type WorkspaceSyncState =
+  | 'connected'
+  | 'saving'
+  | 'saved'
+  | 'offline'
+  | 'sync_pending'
+  | 'conflict'
+  | 'error'
+  | 'demo_local';
+
+export interface StorageStatusInfo {
+  mode: 'demo' | 'production';
+  syncState: WorkspaceSyncState;
+  backendConfigured: boolean;
+  authenticated: boolean;
+  organisationId: string | null;
+  revision: number | null;
+  lastSavedAt: string | null;
+  message: string;
+}
+
+export interface WorkspaceLoadResult {
+  ok: boolean;
+  state: AppState | null;
+  revision: number;
+  schemaVersion: number;
+  checksumSha256: string | null;
+  source: 'demo_local' | 'cloud_database' | 'none';
+  error: string | null;
+}
+
+export interface WorkspaceSaveResult {
+  ok: boolean;
+  revision: number;
+  conflict: boolean;
+  error: string | null;
+}
+
+export interface WorkspaceMigrationResponse {
+  ok: boolean;
+  status: 'completed' | 'skipped_duplicate' | 'conflict' | 'error';
+  revision: number;
+  checksumSha256: string | null;
+  recordCounts: Record<string, number>;
+  message: string;
+}
+
+export interface WorkspaceRepositoryOptions {
+  mode: 'demo' | 'production';
+  organisationId?: string | null;
+  accessToken?: string | null; // Held strictly in memory; never persisted to localStorage
+  localStorageKey?: string;
+}
+
+const DEFAULT_LOCAL_KEY = 'definite_weight_workspace_v2';
+
+/**
+ * Browser-side repository adapter decoupling UI state from persistence backend.
+ * Demo mode uses local browser storage; Production mode calls the Express /api/workspace
+ * endpoints and NEVER silently falls back to demo seed data on error or unauthenticated state.
+ */
+export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
+  const localKey = options.localStorageKey || DEFAULT_LOCAL_KEY;
+
+  function authHeaders(): Record<string, string> {
+    const h: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (options.accessToken) {
+      h.Authorization = `Bearer ${options.accessToken}`;
+    }
+    return h;
+  }
+
+  return {
+    async getStorageStatus(): Promise<StorageStatusInfo> {
+      try {
+        const res = await fetch('/api/storage/status', { cache: 'no-store' });
+        const json = (await res.json()) as {
+          supabaseConfigured?: boolean;
+          message?: string;
+        };
+        if (options.mode === 'demo') {
+          return {
+            mode: 'demo',
+            syncState: 'demo_local',
+            backendConfigured: Boolean(json.supabaseConfigured),
+            authenticated: false,
+            organisationId: null,
+            revision: null,
+            lastSavedAt: null,
+            message: json.supabaseConfigured
+              ? 'Demo workspace active (local browser storage). Cloud backend is configured for sign-in.'
+              : 'Demo workspace active (local browser storage). Central database is not configured.',
+          };
+        }
+        return {
+          mode: 'production',
+          syncState: json.supabaseConfigured
+            ? options.accessToken
+              ? 'connected'
+              : 'error'
+            : 'error',
+          backendConfigured: Boolean(json.supabaseConfigured),
+          authenticated: Boolean(options.accessToken),
+          organisationId: options.organisationId || null,
+          revision: null,
+          lastSavedAt: null,
+          message: json.message || 'Production storage status verified.',
+        };
+      } catch {
+        return {
+          mode: options.mode,
+          syncState: options.mode === 'demo' ? 'demo_local' : 'offline',
+          backendConfigured: false,
+          authenticated: Boolean(options.accessToken),
+          organisationId: options.organisationId || null,
+          revision: null,
+          lastSavedAt: null,
+          message:
+            options.mode === 'demo'
+              ? 'Demo workspace active (offline browser storage).'
+              : 'Offline: unable to reach central storage server.',
+        };
+      }
+    },
+
+    async loadWorkspace(): Promise<WorkspaceLoadResult> {
+      if (options.mode === 'demo') {
+        try {
+          const raw =
+            typeof window !== 'undefined' ? window.localStorage.getItem(localKey) : null;
+          if (!raw) {
+            return {
+              ok: true,
+              state: null,
+              revision: 0,
+              schemaVersion: 2,
+              checksumSha256: null,
+              source: 'none',
+              error: null,
+            };
+          }
+          const parsed = JSON.parse(raw) as AppState;
+          return {
+            ok: true,
+            state: parsed,
+            revision: 0,
+            schemaVersion: parsed.schemaVersion || 2,
+            checksumSha256: null,
+            source: 'demo_local',
+            error: null,
+          };
+        } catch {
+          return {
+            ok: false,
+            state: null,
+            revision: 0,
+            schemaVersion: 2,
+            checksumSha256: null,
+            source: 'demo_local',
+            error: 'Failed to read local demo workspace.',
+          };
+        }
+      }
+
+      // Production mode: NEVER silently fall back to demo/local seed data
+      if (!options.organisationId || !options.accessToken) {
+        return {
+          ok: false,
+          state: null,
+          revision: 0,
+          schemaVersion: 2,
+          checksumSha256: null,
+          source: 'none',
+          error: 'Authentication and organisation selection are required in production mode.',
+        };
+      }
+
+      try {
+        const res = await fetch(
+          `/api/workspace?organisationId=${encodeURIComponent(options.organisationId)}`,
+          { headers: authHeaders(), cache: 'no-store' }
+        );
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          return {
+            ok: false,
+            state: null,
+            revision: 0,
+            schemaVersion: 2,
+            checksumSha256: null,
+            source: 'cloud_database',
+            error: errJson.error || `Failed to load cloud workspace (HTTP ${res.status}).`,
+          };
+        }
+        const data = (await res.json()) as {
+          snapshot: {
+            payload: AppState;
+            revision: number;
+            schemaVersion: number;
+            checksumSha256: string;
+          } | null;
+        };
+        if (!data.snapshot) {
+          return {
+            ok: true,
+            state: null,
+            revision: 0,
+            schemaVersion: 2,
+            checksumSha256: null,
+            source: 'cloud_database',
+            error: null,
+          };
+        }
+        return {
+          ok: true,
+          state: data.snapshot.payload,
+          revision: data.snapshot.revision,
+          schemaVersion: data.snapshot.schemaVersion,
+          checksumSha256: data.snapshot.checksumSha256,
+          source: 'cloud_database',
+          error: null,
+        };
+      } catch {
+        return {
+          ok: false,
+          state: null,
+          revision: 0,
+          schemaVersion: 2,
+          checksumSha256: null,
+          source: 'cloud_database',
+          error: 'Network error while loading production workspace.',
+        };
+      }
+    },
+
+    async saveWorkspace(state: AppState, expectedRevision: number): Promise<WorkspaceSaveResult> {
+      if (options.mode === 'demo') {
+        try {
+          if (typeof window !== 'undefined') {
+            window.localStorage.setItem(localKey, JSON.stringify(state));
+          }
+          return { ok: true, revision: expectedRevision + 1, conflict: false, error: null };
+        } catch {
+          return {
+            ok: false,
+            revision: expectedRevision,
+            conflict: false,
+            error: 'Local browser storage quota exceeded or unavailable.',
+          };
+        }
+      }
+
+      if (!options.organisationId || !options.accessToken) {
+        return {
+          ok: false,
+          revision: expectedRevision,
+          conflict: false,
+          error: 'Authentication required before saving to production storage.',
+        };
+      }
+
+      try {
+        const res = await fetch('/api/workspace', {
+          method: 'PUT',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            organisationId: options.organisationId,
+            expectedRevision,
+            schemaVersion: state.schemaVersion || 2,
+            payload: state,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          revision?: number;
+          currentRevision?: number;
+          error?: string;
+        };
+        if (res.status === 409) {
+          return {
+            ok: false,
+            revision: data.currentRevision ?? expectedRevision,
+            conflict: true,
+            error:
+              data.error ||
+              'Workspace changed elsewhere. Reload the latest cloud revision before saving.',
+          };
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            revision: expectedRevision,
+            conflict: false,
+            error: data.error || `Failed to save workspace (HTTP ${res.status}).`,
+          };
+        }
+        return {
+          ok: true,
+          revision: data.revision ?? expectedRevision + 1,
+          conflict: false,
+          error: null,
+        };
+      } catch {
+        return {
+          ok: false,
+          revision: expectedRevision,
+          conflict: false,
+          error: 'Network error while saving workspace. Local changes remain unsynchronised.',
+        };
+      }
+    },
+
+    async checkWorkspaceRevision(): Promise<{ ok: boolean; revision: number | null; error: string | null }> {
+      if (options.mode === 'demo') {
+        return { ok: true, revision: null, error: null };
+      }
+      if (!options.organisationId || !options.accessToken) {
+        return { ok: false, revision: null, error: 'Authentication required.' };
+      }
+      try {
+        const res = await fetch(
+          `/api/workspace/revision?organisationId=${encodeURIComponent(options.organisationId)}`,
+          { headers: authHeaders(), cache: 'no-store' }
+        );
+        if (!res.ok) {
+          return { ok: false, revision: null, error: `HTTP ${res.status}` };
+        }
+        const data = (await res.json()) as { revision: number };
+        return { ok: true, revision: data.revision, error: null };
+      } catch {
+        return { ok: false, revision: null, error: 'Offline' };
+      }
+    },
+
+    exportWorkspaceBackup(state: AppState): string {
+      return JSON.stringify(
+        {
+          exportedAt: new Date().toISOString(),
+          format: 'definite-weight-workspace-backup',
+          schemaVersion: state.schemaVersion || 2,
+          workspace: state,
+        },
+        null,
+        2
+      );
+    },
+
+    async migrateLocalWorkspace(params: {
+      payload: AppState;
+      sourceSchemaVersion: number;
+      allowOverwriteExisting?: boolean;
+    }): Promise<WorkspaceMigrationResponse> {
+      if (options.mode !== 'production' || !options.organisationId || !options.accessToken) {
+        return {
+          ok: false,
+          status: 'error',
+          revision: 0,
+          checksumSha256: null,
+          recordCounts: {},
+          message: 'Sign in and select an authorised organisation before migrating local data.',
+        };
+      }
+      try {
+        const res = await fetch('/api/workspace/migrate', {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            organisationId: options.organisationId,
+            sourceSchemaVersion: params.sourceSchemaVersion,
+            destinationSchemaVersion: params.payload.schemaVersion || 2,
+            allowOverwriteExisting: Boolean(params.allowOverwriteExisting),
+            payload: params.payload,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          status?: 'completed' | 'skipped_duplicate' | 'conflict';
+          revision?: number;
+          checksumSha256?: string;
+          recordCounts?: Record<string, number>;
+          message?: string;
+          error?: string;
+        };
+        if (res.status === 409) {
+          return {
+            ok: false,
+            status: 'conflict',
+            revision: data.revision ?? 0,
+            checksumSha256: data.checksumSha256 ?? null,
+            recordCounts: data.recordCounts ?? {},
+            message: data.message || data.error || 'Existing cloud workspace conflict.',
+          };
+        }
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: 'error',
+            revision: 0,
+            checksumSha256: null,
+            recordCounts: {},
+            message: data.error || `Migration failed (HTTP ${res.status}).`,
+          };
+        }
+        return {
+          ok: true,
+          status: data.status || 'completed',
+          revision: data.revision ?? 1,
+          checksumSha256: data.checksumSha256 ?? null,
+          recordCounts: data.recordCounts ?? {},
+          message: data.message || 'Migration completed.',
+        };
+      } catch {
+        return {
+          ok: false,
+          status: 'error',
+          revision: 0,
+          checksumSha256: null,
+          recordCounts: {},
+          message: 'Network error during migration. Local workspace was preserved.',
+        };
+      }
+    },
+  };
+}

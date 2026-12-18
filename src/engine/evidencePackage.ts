@@ -40,6 +40,7 @@ import type {
   TelemetryProvenance,
 } from '../types/domain';
 import { isAdultPassengerCategory } from './eligibility';
+import { evaluateDeviceRegulatoryCompliance } from './equipmentCompliance';
 import type { SamplingCalculationResult } from './sampling';
 import type { SampleSufficiencyReport } from './statistics';
 
@@ -643,6 +644,15 @@ export function validateSurveyCalibrationLogs(params: {
       blockedByCalibrationCount += paxForDev.length;
     }
 
+    const easaEquipmentCompliance = evaluateDeviceRegulatoryCompliance(
+      dev,
+      calibrationRecords,
+      {
+        referenceDate,
+        thresholds,
+      }
+    );
+
     rows.push({
       deviceId: dev.deviceId,
       manufacturer: dev.manufacturer,
@@ -670,6 +680,7 @@ export function validateSurveyCalibrationLogs(params: {
       status,
       findings,
       mappedChecklistOrders: Array.from(mappedOrders).sort((a, b) => a - b),
+      easaEquipmentCompliance,
     });
   }
 

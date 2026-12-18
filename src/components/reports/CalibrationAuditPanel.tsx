@@ -216,7 +216,27 @@ export const CalibrationAuditPanel: React.FC<CalibrationAuditPanelProps> = ({
                     </button>
                   </td>
                   <td className="px-5 py-3 text-[11px] leading-relaxed text-[#475569] max-w-xs">
-                    {r.findings.join(' ')}
+                    <div>{r.findings.join(' ')}</div>
+                    {r.easaEquipmentCompliance && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            r.easaEquipmentCompliance.compliant
+                              ? 'bg-emerald-50 text-[#16845B] ring-1 ring-emerald-200'
+                              : 'bg-red-50 text-[#C74646] ring-1 ring-red-200'
+                          }`}
+                        >
+                          {r.easaEquipmentCompliance.compliant
+                            ? r.easaEquipmentCompliance.appliesPassengerCriteria
+                              ? 'AMC2 specs pass'
+                              : 'Baggage scope'
+                            : 'AMC2 spec failure'}
+                        </span>
+                        <span className="font-mono text-[10px] text-[#64748B]">
+                          tol ±{r.easaEquipmentCompliance.allowedToleranceAtRefLoadKg.toFixed(2)} kg @{r.easaEquipmentCompliance.referenceLoadKg} kg
+                        </span>
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))}

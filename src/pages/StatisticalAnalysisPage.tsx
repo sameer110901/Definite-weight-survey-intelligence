@@ -452,11 +452,14 @@ export const StatisticalAnalysisPage: React.FC = () => {
             onChange={(e) => setConfidenceLevel(Number(e.target.value) as 90 | 95 | 98 | 99)}
             className="mt-1 w-full rounded border border-[#E2E8F0] bg-[#F5F7FA] px-2 py-1 text-xs font-semibold text-[#10243A]"
           >
-            <option value={90}>90% Confidence</option>
-            <option value={95}>95% Confidence</option>
-            <option value={98}>98% Confidence</option>
-            <option value={99}>99% Confidence</option>
+            <option value={90}>90% Confidence (Descriptive / Sensitivity)</option>
+            <option value={95}>95% Confidence (EASA Regulatory Basis)</option>
+            <option value={98}>98% Confidence (Descriptive / Sensitivity)</option>
+            <option value={99}>99% Confidence (Descriptive / Sensitivity)</option>
           </select>
+          <div className="mt-1 text-[10px] text-[#64748B]">
+            {confidenceLevel === 95 ? 'EASA Rev 24 basis (unadjusted)' : 'Internal sensitivity mode'}
+          </div>
         </div>
 
         <div>
@@ -694,6 +697,12 @@ export const StatisticalAnalysisPage: React.FC = () => {
                     {stats.confidenceInterval.tCritical !== null
                       ? stats.confidenceInterval.tCritical.toFixed(3)
                       : 'N/A'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[#64748B]">SE / CI Method</span>
+                  <span className="font-mono text-[10px] font-medium text-[#475569]">
+                    Unadjusted (no cluster CI)
                   </span>
                 </div>
               </div>

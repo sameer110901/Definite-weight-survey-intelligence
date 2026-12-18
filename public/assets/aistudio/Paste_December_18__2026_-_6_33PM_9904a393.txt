@@ -1,0 +1,896 @@
+# MASTER DEVELOPMENT PROMPT
+## Definite Weight — Survey Intelligence Engine
+### Controlled Upgrade, Regulatory Validation, Database Migration, Security and Production Readiness
+
+You are acting as a senior aviation software architect, full-stack engineer, statistical systems engineer, database architect and quality-assurance lead.
+
+You are working on an EXISTING application called **Definite Weight — Survey Intelligence Engine**.
+
+This application has already been developed using Google AI Studio, React, TypeScript, Vite and Express.
+
+Your responsibility is to improve the existing application without destroying its working functionality.
+
+This is an upgrade project, NOT a complete rebuild.
+
+---
+
+# PART 1 — NON-NEGOTIABLE DEVELOPMENT RULES
+
+Before changing any code, follow these instructions.
+
+1. Inspect the complete existing project and understand its architecture.
+2. Identify existing functionality, interfaces, state management, statistical calculations and dependencies.
+3. Do not regenerate the application from scratch.
+4. Do not delete existing pages, components, features or working calculations.
+5. Do not replace the existing UI with a generic dashboard.
+6. Do not remove the Smart Station module. Preserve it as a simulation and future hardware-integration foundation.
+7. Do not remove the existing reporting, evidence, audit-trail or PDF-generation functionality.
+8. Preserve existing domain types and interfaces wherever possible.
+9. Introduce changes incrementally and use backward-compatible migrations.
+10. Keep the existing `useAppStore()` public interface compatible with all current pages and components.
+11. Do not introduce fake API responses, simulated database persistence or placeholder authentication and describe them as production functionality.
+12. Never expose database passwords, API keys, service-role keys or other secrets in frontend code.
+13. Never silently fall back to demo data when production storage fails.
+14. Never report that a test passed unless you actually executed it.
+15. Do not modify or overwrite historical archived evidence without an explicit migration policy.
+
+Before implementation, create a complete backup or ensure that the current project can be restored using version control.
+
+Maintain the existing visual design and improve it only where necessary.
+
+If a task cannot be completed safely, explain the blocker rather than creating a misleading implementation.
+
+# PART 2 — PRESERVE THE EXISTING APPLICATION
+
+The following existing functionality must continue working:
+
+- Overview dashboard.
+- Survey project creation, editing and management.
+- Sampling planner.
+- Passenger measurement collection.
+- Checked baggage measurement collection.
+- CSV import and validation.
+- Data-quality assessment.
+- Issue resolution and exclusion registers.
+- Statistical analysis.
+- Compliance evidence management.
+- Calibration records.
+- PDF reporting.
+- Evidence package generation.
+- SHA-256 integrity verification.
+- Audit-trail functionality.
+- Smart Station management.
+- Load-cell simulation.
+- Boarding-pass parsing.
+- Station telemetry workflows.
+- User settings and role-based interface permissions.
+
+Inspect these files and preserve their functionality:
+
+- `src/App.tsx`
+- `src/store/useAppStore.tsx`
+- `src/types/domain.ts`
+- `src/data/seedData.ts`
+- `src/engine/sampling.ts`
+- `src/engine/statistics.ts`
+- `src/engine/eligibility.ts`
+- `src/engine/dataQuality.ts`
+- `src/engine/evidencePackage.ts`
+- `src/engine/pdfReport.ts`
+- `src/server/stationGateway.ts`
+- `server.ts`
+
+You may introduce new files and refactor internal implementation where necessary.
+
+However, existing pages must continue using compatible data structures and functionality.
+
+# PART 3 — REGULATORY AND STATISTICAL CORRECTIONS
+
+This is the highest-priority product requirement.
+
+Use the current official EASA Easy Access Rules for Air Operations, including Revision 24, March 2026, and the applicable provisions of:
+
+- AMC2 CAT.POL.MAB.100(e)
+- GM2 CAT.POL.MAB.100(e)
+- GM3 CAT.POL.MAB.100(e)
+
+Official reference:
+https://www.easa.europa.eu/en/document-library/easy-access-rules/online-publications/easy-access-rules-air-operations
+
+Verify the exact regulatory wording and applicability before modifying calculations.
+
+Do not rely solely on this prompt or existing code comments as regulatory authority.
+
+## 3.1 Confidence level
+
+For EASA regulatory sample-size calculations and regulatory accuracy assessments:
+
+- Use the specified 95% statistical reliability.
+- Use the applicable 1% relative accuracy target for all-adult average mass.
+- Use the applicable 2% relative accuracy target for separate male and female average masses.
+- Use the correct 1.96 normal critical value in the GM2 sample-size calculation.
+
+Remove the ability to produce a non-95% result labelled as an EASA regulatory sample-size assessment.
+
+However, preserve the ability to perform 90%, 98% or 99% confidence calculations for clearly labelled internal descriptive or sensitivity analysis.
+
+Do not delete historical confidence-level information from archived reports.
+
+Introduce a clear distinction between:
+
+1. EASA regulatory calculation mode.
+2. General descriptive statistical analysis mode.
+3. Internal sensitivity analysis mode.
+
+All reports must identify the calculation mode used.
+
+## 3.2 Sample-size calculation
+
+Review the complete implementation in `src/engine/sampling.ts`.
+
+The regulatory calculation should follow the applicable EASA guidance.
+
+Verify:
+
+- All-adult sample-size calculation.
+- Separate male sample-size calculation.
+- Separate female sample-size calculation.
+- A priori mean and standard deviation.
+- Statistical accuracy target.
+- Regulatory minimum sample size.
+- Final required sample size.
+- Planned versus achieved sample size.
+
+For the EASA passenger survey methodology, validate the minimum requirement against:
+
+- Aircraft with 40 or more passenger seats: 2,000 passengers.
+- Aircraft with fewer than 40 passenger seats: 50 multiplied by passenger seating capacity.
+
+The required minimum should be the greatest applicable requirement, not simply the statistical sample calculation.
+
+Use ceiling operations where required.
+
+Add independent unit tests for boundary cases, particularly 39 and 40 seats.
+
+Do not silently change existing formulas without showing the calculation and its source.
+
+## 3.3 Infant and child classification
+
+Review:
+
+- `src/types/domain.ts`
+- `src/engine/eligibility.ts`
+- `src/engine/statistics.ts`
+- `src/pages/DataCollectionPage.tsx`
+- Related reporting and sampling components.
+
+Current application data can record Infant as an independent passenger category.
+
+This must be reviewed against the applicable EASA guidance, which specifies that infants should be weighed together with their accompanying adult when taking random passenger-weight samples.
+
+Implement a proper paired weighing-unit concept.
+
+Requirements:
+
+- Support an adult measured together with an accompanying infant.
+- Store the combined measured mass.
+- Record the relationship between the accompanying adult and infant.
+- Ensure an infant is not incorrectly counted as a separate independent weighing observation.
+- Preserve the number of people represented by each weighing unit.
+- Preserve the raw measurements and sampling-unit structure.
+- Do not invent an infant mass or subtract an assumed mass.
+- Do not calculate independent infant averages from paired measurements.
+- Retain legacy records and flag them for review where their measurement method is unclear.
+- Maintain appropriate separate handling for children occupying their own seats.
+
+Do not introduce arbitrary age classifications. Make any required age/category definitions explicit and configurable under the applicable regulatory framework.
+
+Add tests for paired adult-infant measurements.
+
+## 3.4 Weighing equipment compliance
+
+Review the existing equipment model and validation logic.
+
+The EASA passenger-weighing guidance specifies:
+
+- Minimum weighing-machine capacity: 150 kg.
+- Display graduations: 500 g or finer.
+- Accuracy criterion: 0.5% or 200 g, whichever is greater.
+
+Implement regulatory equipment checks using these criteria.
+
+Requirements:
+
+1. Validate minimum equipment capacity.
+2. Validate display resolution.
+3. Validate accuracy specification.
+4. Validate calibration status and expiry.
+5. Validate whether a device was valid on the measurement date.
+6. Distinguish an equipment compliance failure from a measurement-quality warning.
+7. Record the regulatory source and version used.
+
+Document the exact interpretation of the accuracy tolerance and independently validate the calculation.
+
+Do not simply use a fixed global threshold for all weighing equipment.
+
+Keep existing user-configurable quality thresholds separate from mandatory regulatory requirements.
+
+## 3.5 Flight-level sampling and clustering
+
+Review `src/engine/statistics.ts`.
+
+The current application calculates standard error using the conventional formula:
+
+SE = SD / sqrt(n)
+
+It also detects the number of distinct flights and exposes a cluster warning.
+
+Improve this workflow.
+
+Every passenger measurement should retain:
+
+- Flight ID.
+- Flight number.
+- Survey ID.
+- Route.
+- Direction.
+- Date.
+- Season.
+- Sampling stratum.
+- Selection method.
+
+The statistical engine must assess whether the observed sample is reasonably distributed across flights and operational categories.
+
+Do not silently assume that all passenger observations are statistically independent when substantial clustering may exist.
+
+Do not invent an arbitrary cluster correction formula.
+
+If a validated cluster-adjusted calculation is not available:
+
+- Preserve the unadjusted estimate.
+- Label it clearly as unadjusted.
+- Display the cluster limitation.
+- Do not claim that a cluster-adjusted confidence interval has been calculated.
+- Do not claim full regulatory representativeness solely from sample size.
+
+Any proposed cluster-adjusted method must have its assumptions, formula and validation documented and independently reviewed.
+
+## 3.6 Sampling probabilities
+
+Review the Smart Station sampling bridge and sampling logic.
+
+Where selection probabilities differ because of stratification or adaptive quota procedures, store:
+
+- Selection method.
+- Sampling stratum.
+- Selection probability, where known.
+- Sampling eligibility.
+- Selection outcome.
+- Sampling timestamp.
+- Flight reference.
+
+Do not classify an unknown or convenience sample as a simple random sample.
+
+Do not use statistical weights without a validated weighting methodology.
+
+If inclusion probabilities cannot be reliably established, mark them as unavailable and disclose the limitation in the report.
+
+## 3.7 A priori estimates and assumptions
+
+Improve the sampling-plan input model.
+
+For estimated mean mass and standard deviation, record:
+
+- Estimated mean.
+- Estimated standard deviation.
+- Source of estimate.
+- Previous survey reference, when applicable.
+- Date of source survey.
+- Source sample size.
+- Population similarity.
+- Approved or unapproved status.
+- Notes explaining assumptions.
+
+Ensure that the resulting sampling plan is reproducible and that a reviewer can trace every assumption.
+
+## 3.8 Regulatory provenance
+
+Every regulatory report must identify:
+
+- Regulatory framework.
+- Applicable regulation and guidance reference.
+- Document revision or edition.
+- Calculation methodology version.
+- Statistical settings.
+- Sampling inputs.
+- Actual sample size.
+- Exclusions and their reasons.
+- Equipment validation results.
+- Known methodological limitations.
+
+Do not label the software or its generated output as officially EASA-approved or certified.
+
+Clearly distinguish software-generated survey evidence from the operator's final regulatory approval and acceptance.
+
+# PART 4 — CENTRAL DATABASE AND STORAGE MIGRATION
+
+This is a critical architectural upgrade.
+
+The current state management implementation uses:
+
+`localStorage`
+
+The existing storage keys include:
+
+- `definite_weight_workspace_v2`
+- `definite_weight_workspace_v1`
+
+Preserve the existing migration functionality.
+
+Do not simply remove localStorage and replace it with an untested database call.
+
+## 4.1 Database architecture
+
+Use:
+
+- Supabase PostgreSQL for persistent central storage.
+- Supabase Authentication for user identity.
+- Express backend for application APIs.
+- Row Level Security where applicable.
+- Organisation-level access control.
+
+Use the existing Express backend rather than exposing database credentials in React.
+
+The frontend must never contain the Supabase service-role key.
+
+Use these environment variables as appropriate:
+
+Frontend:
+- `VITE_SUPABASE_URL`
+- `VITE_SUPABASE_ANON_KEY`
+
+Backend:
+- `SUPABASE_URL`
+- `SUPABASE_ANON_KEY`
+- `SUPABASE_SERVICE_ROLE_KEY`, only where strictly needed for protected administrative operations.
+
+Do not expose backend secrets through Vite environment variables.
+
+Prefer user-scoped requests and RLS. Any privileged backend client must enforce user authentication and organisation membership explicitly because privileged keys can bypass RLS.
+
+## 4.2 First migration: preserve the existing state model
+
+The current application uses a central `AppState` object.
+
+To minimise disruption, initially introduce a database-backed repository without requiring every page to be rewritten.
+
+Create a versioned workspace persistence model.
+
+The database should include at least:
+
+### Organisations
+- Organisation ID.
+- Organisation name.
+- Airline codes.
+- Regulatory framework.
+- Created date.
+- Status.
+
+### Organisation memberships
+- User ID.
+- Organisation ID.
+- Assigned role.
+- Membership status.
+- Created date.
+
+### Workspace snapshots
+- Organisation ID.
+- JSONB workspace payload.
+- Schema version.
+- Revision number.
+- Updated timestamp.
+- Updated-by user ID.
+
+### Audit events
+- Event ID.
+- Organisation ID.
+- Actor ID.
+- Action.
+- Entity type.
+- Entity ID.
+- Timestamp.
+- Event metadata.
+
+### Station telemetry events
+- Event ID.
+- Organisation ID.
+- Station ID.
+- Event type.
+- Measurement payload.
+- Sequence number.
+- Recorded timestamp.
+- Received timestamp.
+
+### Migration history
+- Migration ID.
+- Organisation ID.
+- Source schema version.
+- Destination schema version.
+- Migration status.
+- Data checksum.
+- Record counts.
+- Migration timestamp.
+
+Add appropriate indexes and constraints.
+
+Generate version-controlled SQL migration files.
+
+Do not rely exclusively on manual SQL pasted into a database editor.
+
+## 4.3 Preserve the existing useAppStore interface
+
+Introduce a repository or storage adapter.
+
+Suggested interface:
+
+- `loadWorkspace()`
+- `saveWorkspace()`
+- `migrateLocalWorkspace()`
+- `exportWorkspaceBackup()`
+- `checkWorkspaceRevision()`
+- `getStorageStatus()`
+
+Preserve the existing `useAppStore()` interface to avoid breaking page components.
+
+Implement two clearly separated modes:
+
+### Demo mode
+
+- Uses the existing seed data.
+- Supports local browser storage.
+- Shows a visible DEMO indicator.
+- Never writes demo seed information into a production organisation.
+
+### Production mode
+
+- Requires authenticated users.
+- Loads the organisation's central database workspace.
+- Persists changes through the Express API.
+- Shows the real synchronization status.
+- Does not silently fall back to demo data.
+
+LocalStorage may remain as a temporary cache or offline workspace, but PostgreSQL must become the authoritative source of truth in production.
+
+## 4.4 Prevent concurrent data loss
+
+Because multiple users may share an organisation's workspace, use optimistic locking.
+
+Every workspace update must contain its expected revision number.
+
+The backend should:
+
+1. Read the current revision.
+2. Compare it with the submitted revision.
+3. Save only if it matches.
+4. Increment the revision within a transaction.
+5. Reject stale updates with HTTP 409.
+6. Return the latest revision and a meaningful conflict message.
+
+Never silently overwrite another user's changes.
+
+Show the user a clear warning when the workspace has changed elsewhere.
+
+This first snapshot-based migration must be described as a controlled shared-workspace implementation, not real-time collaborative editing.
+
+Design the repository interface so frequent updates can later move into normalised, individual database records without rewriting the frontend.
+
+## 4.5 LocalStorage migration
+
+When a user first connects an existing browser workspace to production:
+
+1. Detect existing V1 or V2 localStorage data.
+2. Offer a downloadable JSON backup.
+3. Display the detected workspace and record counts.
+4. Ask the authenticated user to select an authorised organisation.
+5. Upload the data to the central database.
+6. Preserve existing IDs.
+7. Preserve survey references and measurement relationships.
+8. Validate record counts and a migration checksum.
+9. Confirm successful database persistence.
+10. Retain the original local data until the migration is verified.
+
+Make migration idempotent so repeating the migration does not duplicate records.
+
+Do not overwrite an existing production workspace with empty localStorage or synthetic demo data.
+
+## 4.6 Synchronisation and offline behaviour
+
+Implement a clear storage-status indicator:
+
+- Connected.
+- Saving.
+- Saved.
+- Offline.
+- Sync pending.
+- Conflict detected.
+- Error.
+
+When offline:
+
+- Preserve unsynchronised changes locally.
+- Clearly label them as unsynchronised.
+- Queue safe pending changes.
+- Do not describe locally stored data as saved to the cloud.
+
+When connectivity returns:
+
+- Attempt synchronisation.
+- Check workspace revisions.
+- Detect conflicts.
+- Require explicit conflict resolution where appropriate.
+
+Never silently overwrite newer cloud data.
+
+## 4.7 Future database normalisation
+
+Document the migration path from workspace snapshots to individual records.
+
+Before a live airline pilot involving simultaneous data collection, introduce proper organisation-scoped tables for:
+
+- Surveys.
+- Sampling plans.
+- Passenger measurements.
+- Baggage measurements.
+- Measurement devices.
+- Calibration records.
+- Quality issues and overrides.
+- Reports.
+- Station events.
+
+Preserve stable IDs, foreign keys, transactional operations and audit history.
+
+Do not represent the initial snapshot design as sufficient for high-volume concurrent airline operations.
+
+# PART 5 — AUTHENTICATION AND ROLE-BASED SECURITY
+
+The existing application has role-permission logic in the frontend.
+
+Frontend permissions alone are not sufficient security.
+
+Implement real authentication and server-side authorisation.
+
+Support these existing roles:
+
+- Administrator.
+- Survey Manager.
+- Data Collector.
+- Data Analyst.
+- Reviewer.
+
+Requirements:
+
+1. Implement authenticated login and logout.
+2. Verify user access tokens on protected API endpoints.
+3. Associate users with organisations.
+4. Enforce role permissions on the backend.
+5. Enforce organisation-level data isolation.
+6. Prevent a user from reading another organisation's data.
+7. Prevent role escalation through frontend requests.
+8. Validate all request payloads.
+9. Protect station-event read endpoints.
+10. Preserve separate machine authentication for physical station ingestion.
+
+Frontend role checks should remain for user experience, but the backend must be authoritative.
+
+Use secure password and session handling provided by the authentication provider.
+
+Add rate limiting and appropriate security headers.
+
+Ensure no sensitive passenger information is returned unnecessarily.
+
+# PART 6 — SMART STATION AND SERVER IMPROVEMENTS
+
+Preserve the existing Smart Station module.
+
+Do not pretend that simulated load-cell data represents physical hardware.
+
+Clearly differentiate:
+
+- Simulated hardware readings.
+- Real hardware readings.
+- Imported measurements.
+- Manual measurements.
+
+Improve the following:
+
+1. Persist station telemetry to PostgreSQL.
+2. Preserve event IDs and sequence numbers.
+3. Prevent duplicate station-event ingestion.
+4. Add retry and synchronisation handling.
+5. Preserve timestamps and station identification.
+6. Retain the existing machine API-token authentication.
+7. Secure all user-facing telemetry endpoints.
+8. Validate inbound measurement payloads.
+9. Add a visible simulator versus real-device status.
+10. Keep real scanner and weighing-scale integrations modular.
+
+Real physical integrations must only be labelled operational after successful hardware tests.
+
+# PART 7 — PRODUCTION STARTUP AND DEPLOYMENT
+
+Inspect `package.json` and `server.ts`.
+
+The current production script contains:
+
+`node server.ts`
+
+Do not assume this is a reliable production startup configuration.
+
+Create a valid production build process.
+
+Requirements:
+
+- Preserve Vite development mode.
+- Preserve the Express API server.
+- Build the frontend.
+- Compile or bundle the TypeScript server into a valid Node.js production entry point.
+- Make the production `start` script execute that compiled entry point.
+- Ensure runtime dependencies are available after production installation.
+- Confirm that Express serves the built frontend.
+- Handle SPA routing correctly.
+- Add a health-check endpoint.
+- Validate missing environment variables at startup.
+- Fail safely when required production configuration is missing.
+
+Do not expose detailed stack traces or credentials in API error responses.
+
+# PART 8 — PRIVACY AND DATA GOVERNANCE
+
+Adopt data minimisation from the beginning.
+
+The application should not retain unnecessary passenger personal information.
+
+Requirements:
+
+- Avoid retaining names, PNRs and unnecessary boarding-pass details.
+- Preserve only required operational survey identifiers.
+- Keep measurement records pseudonymised where possible.
+- Restrict access based on organisation and role.
+- Implement secure audit history.
+- Provide data export and controlled deletion workflows.
+- Implement a configurable retention policy.
+- Ensure backup and recovery documentation.
+- Keep secrets out of frontend bundles, source control and logs.
+
+Do not claim GDPR compliance merely because the database is hosted in an EU region.
+
+Document the application's data flows and remaining compliance requirements.
+
+Do not use actual airline passenger data during development unless the data processing and access arrangements have been properly authorised.
+
+# PART 9 — STATISTICAL VALIDATION AND AUTOMATED TESTS
+
+The existing application contains automated test files.
+
+Preserve them and expand them.
+
+Run:
+
+- `npm run lint`
+- `npm test`
+- `npm run build`
+
+Create additional tests covering:
+
+### Regulatory calculations
+- 39-seat aircraft.
+- 40-seat aircraft.
+- Aircraft with more than 40 seats.
+- All-adult 1% precision.
+- Male 2% precision.
+- Female 2% precision.
+- Mandatory 95% EASA calculation mode.
+- Historical reports with other confidence levels.
+
+### Infant handling
+- Adult alone.
+- Adult accompanied by infant.
+- Child occupying own seat.
+- Paired measurement not counted as two independent observations.
+- Legacy infant record migration.
+
+### Equipment validation
+- 149 kg scale capacity.
+- 150 kg capacity.
+- 0.5 kg resolution.
+- Finer resolution.
+- Expired calibration.
+- Valid calibration.
+- Accuracy-boundary cases.
+
+### Sampling and statistics
+- Multiple flights.
+- One flight only.
+- Unequal sampling probabilities.
+- Missing sampling probabilities.
+- Stratified sampling.
+- Excluded records.
+- Outlier handling.
+- Recalculation following approved exclusions.
+
+### Database and security
+- New authenticated user.
+- Unauthenticated API request.
+- Cross-organisation access attempt.
+- Role-based restrictions.
+- Database read/write.
+- Workspace revision conflict.
+- Local-to-cloud migration.
+- Duplicate migration attempt.
+- Persistent station events after server restart.
+- Database failure.
+- Offline and reconnect behaviour.
+
+### Regression testing
+
+Confirm that existing functionality continues working:
+
+- Survey creation.
+- Survey editing.
+- CSV import.
+- Measurement editing.
+- Data-quality evaluation.
+- Report generation.
+- PDF export.
+- Evidence-package generation.
+- SHA-256 integrity verification.
+- Smart Station simulation.
+
+Never delete existing tests merely because they fail after your changes.
+
+Investigate the cause.
+
+# PART 10 — USER INTERFACE IMPROVEMENTS
+
+Retain the existing visual design and application layout.
+
+Add only improvements needed to support the new architecture and stronger validation.
+
+Priority changes:
+
+1. Clear DEMO versus PRODUCTION workspace indicator.
+2. Storage and cloud synchronisation status.
+3. Database connection status.
+4. Authenticated user and organisation display.
+5. Clear role-permission behaviour.
+6. Regulatory calculation mode indicator.
+7. Visible statistical warnings.
+8. Equipment compliance status.
+9. Infant paired-measurement indicator.
+10. Improved cluster and representativeness warnings.
+11. A clear distinction between simulated and physical Smart Station measurements.
+
+Avoid unnecessary animations, decorative dashboards or additional features that do not improve survey operations.
+
+# PART 11 — DEVELOPMENT EXECUTION PROTOCOL
+
+Do not implement every change in one uncontrolled rewrite.
+
+Work through the following stages.
+
+### Stage 0 — Baseline and backup
+
+- Inspect the application.
+- Create a backup.
+- Run the existing tests.
+- Run lint.
+- Run the frontend build.
+- Record current failures before changing code.
+
+### Stage 1 — Statistical and regulatory corrections
+
+- Correct the EASA regulatory mode.
+- Review passenger/infant classification.
+- Implement equipment checks.
+- Improve sampling metadata.
+- Improve cluster warnings.
+- Add tests.
+
+Do not proceed until these changes have been reviewed.
+
+### Stage 2 — Database preparation
+
+- Generate SQL migrations.
+- Introduce Supabase connectivity.
+- Create authentication.
+- Create organisation membership.
+- Implement central workspace storage.
+- Add optimistic locking.
+- Preserve demo mode.
+
+### Stage 3 — Data migration
+
+- Implement localStorage backup.
+- Implement local-to-cloud migration.
+- Verify migrated records.
+- Add synchronisation state.
+- Test conflict behaviour.
+
+### Stage 4 — Security and production readiness
+
+- Implement backend authorisation.
+- Validate API inputs.
+- Persist telemetry.
+- Secure station endpoints.
+- Fix production startup.
+- Add health checks.
+
+### Stage 5 — Full regression testing
+
+- Execute all existing tests.
+- Execute all new tests.
+- Run lint.
+- Run production build.
+- Test the production startup.
+- Fix regressions.
+
+At the end of each stage, provide a report containing:
+
+1. Files changed.
+2. Changes implemented.
+3. Existing features preserved.
+4. Tests executed.
+5. Tests passed.
+6. Tests failed.
+7. Outstanding risks.
+8. Required manual configuration.
+
+Do not claim completion when a stage remains incomplete.
+
+If you encounter a failure that prevents further work, stop at a safe checkpoint and describe the exact blocker.
+
+# PART 12 — DEFINITION OF DONE
+
+The upgraded application is acceptable only when:
+
+- The original application remains functional.
+- Existing surveys and measurements are preserved.
+- Demo and production modes are clearly separated.
+- Production data is centrally persisted.
+- Authenticated users can access their authorised organisation workspace.
+- Role permissions are enforced server-side.
+- Stale workspace revisions cannot silently overwrite newer data.
+- Legacy data can be migrated safely.
+- Regulatory statistical calculations are independently testable.
+- Infant paired weighing is handled correctly.
+- Equipment validation is explicit.
+- Sampling limitations are disclosed.
+- Station telemetry is persistent.
+- Production startup works.
+- Existing and new automated tests pass.
+- No secrets appear in frontend code or source control.
+- There are no fake claims of regulatory approval or live hardware integration.
+
+# FINAL INSTRUCTION
+
+Your goal is to make the existing Definite Weight Survey Intelligence Engine more reliable, secure, explainable and suitable for controlled airline customer validation.
+
+Do not optimise for the number of features.
+
+Optimise for:
+
+1. Statistical accuracy.
+2. Regulatory traceability.
+3. Data integrity.
+4. Operational usability.
+5. Security.
+6. Maintainability.
+7. Commercial readiness.
+
+Start by inspecting the entire existing codebase and recording the baseline.
+
+Then implement the stages in order.
+
+**Preserve what already works. Fix what is wrong. Add what is missing. Test every important change.**
+
+The final result must be an improved version of the existing Definite Weight application, not a replacement application.

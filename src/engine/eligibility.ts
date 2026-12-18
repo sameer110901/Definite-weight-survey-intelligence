@@ -8,6 +8,8 @@ import type {
   PassengerMeasurement,
   QualityThresholds,
   Survey,
+  WeighingUnitSummary,
+  WeighingUnitType,
 } from '../types/domain';
 
 export const RECOGNISABLE_PASSENGER_CATEGORIES: ReadonlySet<PassengerCategory> = new Set([
@@ -23,6 +25,142 @@ export function isAdultPassengerCategory(category: PassengerCategory): boolean {
   // 'Adult (All)' represents an individual adult whose sex was not recorded,
   // never a pre-aggregated sum. Never overlaps with Male or Female at row level.
   return category === 'Male' || category === 'Female' || category === 'Adult (All)';
+}
+
+export interface WeighingUnitClassification {
+  unitType: WeighingUnitType;
+  peopleCount: number;
+  pairedInfantCount: number;
+  isPairedAdultInfant: boolean;
+  isLegacyStandaloneInfant: boolean;
+  requiresInfantMethodReview: boolean;
+  explanation: string;
+}
+
+/**
+ * Classifies a passenger measurement as an independent observation unit under
+ * EASA AMC2 CAT.POL.MAB.100(e) (Rev 24, March 2026):
+ * - Infants should be weighed together with the accompanying adult as a single paired unit.
+ * - Never invents or subtracts an assumed infant mass.
+ * - Retains legacy standalone Infant records and flags them for methodological review.
+ */
+export function classifyWeighingUnit(measurement: PassengerMeasurement): WeighingUnitClassification {
+  const isAdult = isAdultPassengerCategory(measurement.passengerCategory);
+  const declaredPairedInfants = Math.max(0, Math.round(measurement.pairedInfantCount ?? 0));
+
+  if (
+    isAdult &&
+    (measurement.weighingUnitType === 'adult_with_infant_pair' || declaredPairedInfants > 0)
+  ) {
+    const infantCount = Math.max(1, declaredPairedInfants || 1);
+    const peopleCount = Math.max(
+      1 + infantCount,
+      Math.round(measurement.peopleRepresentedCount ?? 1 + infantCount)
+    );
+    return {
+      unitType: 'adult_with_infant_pair',
+      peopleCount,
+      pairedInfantCount: infantCount,
+      isPairedAdultInfant: true,
+      isLegacyStandaloneInfant: false,
+      requiresInfantMethodReview: false,
+      explanation: `Paired weighing unit: 1 accompanying adult weighed together with ${infantCount} infant(s) (${peopleCount} people represented, 1 statistical weighing unit). No infant mass assumed or subtracted.`,
+    };
+  }
+
+  if (measurement.passengerCategory === 'Infant') {
+    if (measurement.occupiesOwnSeat === true) {
+      return {
+        unitType: 'individual',
+        peopleCount: 1,
+        pairedInfantCount: 0,
+        isPairedAdultInfant: false,
+        isLegacyStandaloneInfant: false,
+        requiresInfantMethodReview: false,
+        explanation:
+          'Infant occupying a separate passenger seat; classified individually per operator child-seat policy (excluded from All-Adult averages).',
+      };
+    }
+    return {
+      unitType: 'legacy_unverified_infant',
+      peopleCount: 1,
+      pairedInfantCount: 0,
+      isPairedAdultInfant: false,
+      isLegacyStandaloneInfant: true,
+      requiresInfantMethodReview: true,
+      explanation:
+        'Standalone legacy Infant record. Under AMC2 CAT.POL.MAB.100(e), infants should be weighed together with the accompanying adult; retained and flagged for review without altering raw mass.',
+    };
+  }
+
+  if (measurement.passengerCategory === 'Child') {
+    return {
+      unitType: 'individual',
+      peopleCount: Math.max(1, Math.round(measurement.peopleRepresentedCount ?? 1)),
+      pairedInfantCount: 0,
+      isPairedAdultInfant: false,
+      isLegacyStandaloneInfant: false,
+      requiresInfantMethodReview: false,
+      explanation: 'Child occupying own seat; evaluated separately from All-Adult averages.',
+    };
+  }
+
+  return {
+    unitType: 'individual',
+    peopleCount: Math.max(1, Math.round(measurement.peopleRepresentedCount ?? 1)),
+    pairedInfantCount: 0,
+    isPairedAdultInfant: false,
+    isLegacyStandaloneInfant: false,
+    requiresInfantMethodReview: false,
+    explanation: 'Individual weighing unit (1 person represented).',
+  };
+}
+
+export function isPairedAdultInfantMeasurement(measurement: PassengerMeasurement): boolean {
+  return classifyWeighingUnit(measurement).isPairedAdultInfant;
+}
+
+export function getWeighingUnitPeopleCount(measurement: PassengerMeasurement): number {
+  return classifyWeighingUnit(measurement).peopleCount;
+}
+
+export function summarizeWeighingUnits(measurements: PassengerMeasurement[]): WeighingUnitSummary {
+  let totalPeopleRepresented = 0;
+  let adultIndividualUnits = 0;
+  let pairedAdultInfantUnits = 0;
+  let totalPairedInfants = 0;
+  let childrenOwnSeatUnits = 0;
+  let legacyStandaloneInfantUnits = 0;
+  let requiresInfantMethodReviewCount = 0;
+
+  for (const m of measurements) {
+    const cls = classifyWeighingUnit(m);
+    totalPeopleRepresented += cls.peopleCount;
+    if (cls.isPairedAdultInfant) {
+      pairedAdultInfantUnits++;
+      totalPairedInfants += cls.pairedInfantCount;
+    } else if (cls.isLegacyStandaloneInfant) {
+      legacyStandaloneInfantUnits++;
+    } else if (m.passengerCategory === 'Child' || (m.passengerCategory === 'Infant' && m.occupiesOwnSeat)) {
+      childrenOwnSeatUnits++;
+    } else if (isAdultPassengerCategory(m.passengerCategory)) {
+      adultIndividualUnits++;
+    }
+    if (cls.requiresInfantMethodReview) {
+      requiresInfantMethodReviewCount++;
+    }
+  }
+
+  return {
+    totalWeighingUnits: measurements.length,
+    totalPeopleRepresented,
+    adultIndividualUnits,
+    pairedAdultInfantUnits,
+    totalPairedInfants,
+    childrenOwnSeatUnits,
+    legacyStandaloneInfantUnits,
+    requiresInfantMethodReviewCount,
+  };
 }
 
 export function matchesAnalysisPopulation(
@@ -354,6 +492,11 @@ export function evaluateMeasurementEligibility(
   // Manual flagging warning when no specific issue exists
   if (measurement.isFlagged && linkedIssues.length === 0) {
     warningIssues.push('Record was manually flagged for review.');
+  }
+
+  const unitCls = classifyWeighingUnit(measurement);
+  if (unitCls.requiresInfantMethodReview) {
+    warningIssues.push(unitCls.explanation);
   }
 
   if (!measurement.notes?.trim()) {

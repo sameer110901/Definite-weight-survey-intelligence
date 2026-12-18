@@ -14,6 +14,7 @@ import {
 } from '../engine/sampling';
 import { evaluateSampleSufficiency } from '../engine/statistics';
 import type {
+  CalculationMode,
   Direction,
   PassengerCategory,
   SamplingAllocationRow,
@@ -587,25 +588,58 @@ export const SamplingPlannerPage: React.FC = () => {
             </div>
 
             <div>
+              <label htmlFor="sp-calc-mode" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Calculation Mode
+              </label>
+              <select
+                id="sp-calc-mode"
+                value={draft.calculationMode || 'easa_regulatory'}
+                onChange={(e) => {
+                  const nextMode = e.target.value as CalculationMode;
+                  setDraft({
+                    ...draft,
+                    calculationMode: nextMode,
+                    confidenceLevel: nextMode === 'easa_regulatory' ? 95 : draft.confidenceLevel,
+                  });
+                }}
+                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs font-medium text-[#10243A]"
+              >
+                <option value="easa_regulatory">EASA Regulatory (95% CI locked)</option>
+                <option value="descriptive_general">General Descriptive Analysis</option>
+                <option value="sensitivity_internal">Internal Sensitivity Analysis</option>
+              </select>
+            </div>
+
+            <div>
               <label htmlFor="sp-conf" className="mb-1 block text-xs font-medium text-[#172B3A]">
                 Desired Confidence Level
               </label>
               <select
                 id="sp-conf"
-                value={draft.confidenceLevel}
+                disabled={(draft.calculationMode || 'easa_regulatory') === 'easa_regulatory'}
+                value={
+                  (draft.calculationMode || 'easa_regulatory') === 'easa_regulatory'
+                    ? 95
+                    : draft.confidenceLevel
+                }
                 onChange={(e) =>
                   setDraft({
                     ...draft,
                     confidenceLevel: Number(e.target.value) as 90 | 95 | 98 | 99,
                   })
                 }
-                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs"
+                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs disabled:bg-[#F1F5F9] disabled:text-[#475569]"
               >
-                <option value={90}>90% (z = 1.6449)</option>
-                <option value={95}>95% (z = 1.9600)</option>
-                <option value={98}>98% (z = 2.3263)</option>
-                <option value={99}>99% (z = 2.5758)</option>
+                <option value={90}>90% (z = 1.6449) — Non-regulatory</option>
+                <option value={95}>95% (z = 1.9600) — EASA GM2</option>
+                <option value={98}>98% (z = 2.3263) — Non-regulatory</option>
+                <option value={99}>99% (z = 2.5758) — Non-regulatory</option>
               </select>
+              {(draft.calculationMode || 'easa_regulatory') === 'easa_regulatory' && (
+                <p className="mt-1 text-[10px] text-[#64748B]">
+                  Locked to 95% (z = 1.96) per GM2 CAT.POL.MAB.100(e) Rev 24.
+                </p>
+              )}
             </div>
 
             <div>

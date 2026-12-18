@@ -11,6 +11,8 @@ export interface SamplingDecision {
   reason: string;
   methodUsed: StationSamplingRule['method'];
   mode: StationSamplingRule['mode'];
+  selectionProbability: number | null;
+  probabilityKnown: boolean;
 }
 
 /**
@@ -69,6 +71,8 @@ export function evaluateStationSamplingSelection(params: {
       reason: 'Station configured to ALL_PASSENGERS protocol.',
       methodUsed: rule.method,
       mode: rule.mode,
+      selectionProbability: 1,
+      probabilityKnown: true,
     };
   }
 
@@ -84,6 +88,8 @@ export function evaluateStationSamplingSelection(params: {
           reason: `Selected by systematic interval sampling (every ${interval} passengers, random start #${offset}; sequence #${passengerSequenceIndex}).`,
           methodUsed: 'interval',
           mode: 'SAMPLE_ONLY',
+          selectionProbability: 1 / interval,
+          probabilityKnown: true,
         }
       : {
           selected: false,
@@ -91,6 +97,8 @@ export function evaluateStationSamplingSelection(params: {
           reason: `Not selected by systematic interval sampling (every ${interval} passengers, random start #${offset}; sequence #${passengerSequenceIndex}).`,
           methodUsed: 'interval',
           mode: 'SAMPLE_ONLY',
+          selectionProbability: 1 / interval,
+          probabilityKnown: true,
         };
   }
 
@@ -110,6 +118,8 @@ export function evaluateStationSamplingSelection(params: {
             : `Selected under stratified sampling maintenance rate (p=${(effectiveProb * 100).toFixed(0)}%).`,
           methodUsed: 'stratified',
           mode: 'SAMPLE_ONLY',
+          selectionProbability: effectiveProb,
+          probabilityKnown: true,
         }
       : {
           selected: false,
@@ -117,6 +127,8 @@ export function evaluateStationSamplingSelection(params: {
           reason: `Not selected under stratified flight/route sampling.`,
           methodUsed: 'stratified',
           mode: 'SAMPLE_ONLY',
+          selectionProbability: effectiveProb,
+          probabilityKnown: true,
         };
   }
 
@@ -130,6 +142,8 @@ export function evaluateStationSamplingSelection(params: {
         reason: `Selected by random gate sampling (p=${(prob * 100).toFixed(0)}%).`,
         methodUsed: 'random',
         mode: 'SAMPLE_ONLY',
+        selectionProbability: prob > 0 ? prob : null,
+        probabilityKnown: prob > 0,
       }
     : {
         selected: false,
@@ -137,6 +151,8 @@ export function evaluateStationSamplingSelection(params: {
         reason: `Not selected by random gate sampling (p=${(prob * 100).toFixed(0)}%). No weight record created.`,
         methodUsed: 'random',
         mode: 'SAMPLE_ONLY',
+        selectionProbability: prob > 0 ? prob : null,
+        probabilityKnown: prob > 0,
       };
 }
 

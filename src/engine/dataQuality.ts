@@ -12,7 +12,7 @@ import type {
   RepresentativenessReviewState,
   Survey,
 } from '../types/domain';
-import { RECOGNISABLE_PASSENGER_CATEGORIES } from './eligibility';
+import { classifyWeighingUnit, RECOGNISABLE_PASSENGER_CATEGORIES } from './eligibility';
 
 function countDecimalPlaces(num: number): number {
   if (!Number.isFinite(num)) return 0;
@@ -213,6 +213,25 @@ export function evaluateSurveyDataQuality(
         severity: 'Medium',
         description: 'Survey requires Male/Female classification, but record is logged as Adult (All).',
         recommendedAction: 'Verify category entry or evaluate under All-Adult scope only.',
+        reviewStatus: ov.status,
+        overrideRecord: ov.record,
+      });
+    }
+
+    const unitClassification = classifyWeighingUnit(m);
+    if (unitClassification.requiresInfantMethodReview) {
+      const id = `ISS-INF-LEG-${m.id}`;
+      const ov = getOverride(id);
+      issues.push({
+        id,
+        surveyId: survey.id,
+        measurementId: m.id,
+        recordType: 'Passenger',
+        category: 'Measurement Validation',
+        severity: 'Medium',
+        description: unitClassification.explanation,
+        recommendedAction:
+          'Confirm whether this infant occupied a separate seat or should be logged as part of a paired adult-infant weighing unit in future surveys. Do not invent or subtract an assumed infant mass.',
         reviewStatus: ov.status,
         overrideRecord: ov.record,
       });

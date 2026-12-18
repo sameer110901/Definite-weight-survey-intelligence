@@ -5,12 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "start": "node server.ts",
-    "build": "vite build",
+    "start": "node dist-server/server.mjs",
+    "build": "vite build && npm run build:server",
+    "build:server": "esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/server.mjs",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/engine/engine.test.ts src/station/station.test.ts src/engine/evidencePackage.test.ts src/server/stationGateway.test.ts"
+    "test": "tsx --test src/engine/engine.test.ts src/engine/regulatory.test.ts src/station/station.test.ts src/engine/evidencePackage.test.ts src/server/stationGateway.test.ts src/server/supabaseWorkspace.test.ts src/storage/localMigration.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

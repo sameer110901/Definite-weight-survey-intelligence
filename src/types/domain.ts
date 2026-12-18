@@ -37,6 +37,104 @@ export type AnalysisPopulation =
 export type InclusionStatus = 'Yes' | 'No' | 'Unknown';
 export type InclusionSource = 'explicit' | 'csv' | 'manual' | 'legacy-unverified';
 
+export type CalculationMode =
+  | 'easa_regulatory'
+  | 'descriptive_general'
+  | 'sensitivity_internal';
+
+export type WeighingUnitType =
+  | 'individual'
+  | 'adult_with_infant_pair'
+  | 'legacy_unverified_infant';
+
+export type SamplingSelectionMethod =
+  | 'simple_random'
+  | 'systematic_interval'
+  | 'stratified'
+  | 'convenience'
+  | 'all_passengers'
+  | 'unknown';
+
+export interface PassengerAgeClassificationConfig {
+  childMaxAgeYears: number;
+  infantMaxAgeYears: number;
+  regulatorySource: string;
+  note?: string;
+}
+
+export interface APrioriEstimateProvenance {
+  sourceType:
+    | 'previous_survey'
+    | 'pilot_survey'
+    | 'published_reference'
+    | 'expert_judgement'
+    | 'unverified_default';
+  sourceSurveyRef?: string;
+  sourceDate?: string;
+  sourceSampleSize?: number;
+  populationSimilarity: 'High' | 'Moderate' | 'Low' | 'Unverified';
+  approvedForPlanning: boolean;
+  assumptionsNote: string;
+}
+
+export interface ClusterAssessment {
+  distinctFlightCount: number;
+  observationCount: number;
+  meanObservationsPerFlight: number;
+  maxFlightSharePct: number;
+  maxFlightNumber: string | null;
+  concentrationLevel: 'Low' | 'Moderate' | 'High' | 'Single Flight' | 'None';
+  inferenceMethod: 'Unadjusted (assumes independent observations)';
+  clusterAdjustedComputed: false;
+  limitations: string[];
+}
+
+export interface WeighingUnitSummary {
+  totalWeighingUnits: number;
+  totalPeopleRepresented: number;
+  adultIndividualUnits: number;
+  pairedAdultInfantUnits: number;
+  totalPairedInfants: number;
+  childrenOwnSeatUnits: number;
+  legacyStandaloneInfantUnits: number;
+  requiresInfantMethodReviewCount: number;
+}
+
+export interface SamplingProbabilityDisclosure {
+  knownProbabilityCount: number;
+  unavailableProbabilityCount: number;
+  byMethod: Record<SamplingSelectionMethod, number>;
+  classifiedAsSimpleRandom: boolean;
+  disclosureNote: string;
+}
+
+export interface EquipmentCriterionCheck {
+  criterion: 'Capacity' | 'Resolution' | 'Accuracy Specification' | 'Calibration Deviation' | 'Calibration Validity';
+  required: string;
+  actual: string;
+  passed: boolean;
+  severity: 'equipment_compliance' | 'measurement_quality_warning' | 'info';
+  detail: string;
+}
+
+export interface EquipmentComplianceResult {
+  deviceId: string;
+  appliesPassengerCriteria: boolean;
+  compliant: boolean;
+  failureLevel: 'none' | 'measurement_quality_warning' | 'equipment_compliance';
+  regulatorySource: string;
+  regulatoryEdition: string;
+  toleranceFormula: string;
+  referenceLoadKg: number;
+  allowedToleranceAtRefLoadKg: number;
+  allowedToleranceAtMinLoadKg: number;
+  calibrationValidOnDate: boolean;
+  referenceDateUsed: string;
+  checks: EquipmentCriterionCheck[];
+  findings: string[];
+  warnings: string[];
+}
+
 export type Direction = 'Outbound' | 'Inbound';
 export type Season = 'Winter' | 'Spring' | 'Summer' | 'Autumn';
 export type MeasurementMethodType =
@@ -186,6 +284,9 @@ export interface MethodologyConfig {
   defaultGenderRelAccuracy: number; // 0.02
   baggageMinSample: number; // 2000
   baggageRelAccuracy: number; // 0.01
+  regulatoryEdition?: string;
+  calculationMode?: CalculationMode;
+  ageClassification?: PassengerAgeClassificationConfig;
 }
 
 export interface Survey {
@@ -273,6 +374,19 @@ export interface PassengerMeasurement {
   firmwareVersion?: string;
   softwareVersion?: string;
   exclusionReason?: string;
+  // Optional Stage 1 paired weighing-unit & sampling probability metadata (backward-compatible)
+  weighingUnitType?: WeighingUnitType;
+  pairedInfantCount?: number;
+  peopleRepresentedCount?: number;
+  pairedGroupId?: string;
+  occupiesOwnSeat?: boolean;
+  legacyInfantReviewFlag?: boolean;
+  selectionMethod?: SamplingSelectionMethod;
+  samplingStratum?: string;
+  selectionProbability?: number | null;
+  samplingEligible?: boolean;
+  selectionOutcome?: 'selected' | 'declined' | 'unavailable' | 'not_selected' | 'unknown';
+  samplingTimestamp?: string;
 }
 
 export interface BaggageMeasurement {
@@ -337,6 +451,8 @@ export interface SamplingPlan {
   baggageMinimumSample: number;
   allocations: SamplingAllocationRow[];
   updatedAt: string;
+  calculationMode?: CalculationMode;
+  aPrioriProvenance?: APrioriEstimateProvenance;
 }
 
 export interface QualityThresholds {
@@ -467,6 +583,7 @@ export interface ConfidenceIntervalResult {
   upperBound: number | null;
   clusterWarning: boolean;
   flightClusterCount: number;
+  clusterAssessment?: ClusterAssessment;
 }
 
 export interface StatisticalAnalysis {
@@ -583,6 +700,8 @@ export interface GeneratedReport {
   mappedExclusionCount?: number;
   telemetryCaptureCount?: number;
   telemetryProvenance?: TelemetryProvenance;
+  calculationMode?: CalculationMode;
+  regulatoryEdition?: string;
 }
 
 export interface AuditEvent {
@@ -931,6 +1050,7 @@ export interface DeviceCalibrationAuditRow {
   status: CalibrationValidationStatus;
   findings: string[];
   mappedChecklistOrders: number[];
+  easaEquipmentCompliance?: EquipmentComplianceResult;
 }
 
 export interface CalibrationAuditSummary {

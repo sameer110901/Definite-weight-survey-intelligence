@@ -2,6 +2,7 @@ import type {
   AnalysisPopulation,
   AuditEvent,
   BaggageMeasurement,
+  CalculationMode,
   CalibrationRecord,
   CategoryBreakdownRow,
   ComplianceChecklistItem,
@@ -19,6 +20,7 @@ import type {
   RepresentativenessReviewState,
   RouteComparisonRow,
   SamplingPlan,
+  SamplingProbabilityDisclosure,
   SmartStation,
   StationIngestionLog,
   StationIntegrationSettings,
@@ -26,14 +28,21 @@ import type {
   StationSamplingEvent,
   StatisticalAnalysis,
   Survey,
+  WeighingUnitSummary,
 } from '../types/domain';
-import { getPopulationLabel } from './eligibility';
+import { getPopulationLabel, summarizeWeighingUnits } from './eligibility';
 import { buildEvidencePackageManifest } from './evidencePackage';
-import { evaluateSamplingPlan, type SamplingCalculationResult } from './sampling';
+import {
+  EASA_REGULATORY_CONSTANTS,
+  evaluateSamplingPlan,
+  getCalculationModeLabel,
+  type SamplingCalculationResult,
+} from './sampling';
 import { buildDatasetSnapshotRef } from './selectors';
 import {
   analyzeBaggageMeasurements,
   analyzePassengerMeasurements,
+  assessSamplingProbabilityDisclosure,
   compareByDirection,
   compareSurveyCohorts,
   computeCategoryBreakdown,
@@ -80,6 +89,18 @@ export interface ReportDataBundle {
   checklist: ComplianceChecklistItem[];
   includeDemoBanner: boolean;
   evidencePackage: EvidencePackageManifest;
+  calculationMode: CalculationMode;
+  calculationModeLabel: string;
+  weighingUnitSummary: WeighingUnitSummary;
+  samplingProbabilityDisclosure: SamplingProbabilityDisclosure;
+  regulatoryProvenance: {
+    framework: string;
+    regulatoryRefs: string;
+    regulatoryEdition: string;
+    methodologyVersion: string;
+    calculationModeLabel: string;
+    authorityNotice: string;
+  };
 }
 
 export interface BuildReportBundleParams {
@@ -98,6 +119,7 @@ export interface BuildReportBundleParams {
   selectedPopulation?: AnalysisPopulation;
   eligibilityBasis?: 'survey' | 'descriptive';
   confidenceLevel?: 90 | 95 | 98 | 99;
+  calculationMode?: CalculationMode;
   versionNumber?: string;
   generatedBy?: string;
   generatedAt?: string;
@@ -154,12 +176,21 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
 
   const plan = samplingPlans[survey.id];
   const methodologySnapshot = survey.methodologySnapshot || methodology;
-  const effectiveConfidence =
+  const requestedConfidence =
     confidenceLevel || plan?.confidenceLevel || methodologySnapshot.defaultConfidenceLevel;
+  const calculationMode: CalculationMode =
+    params.calculationMode ||
+    (requestedConfidence !== 95
+      ? 'sensitivity_internal'
+      : plan?.calculationMode || methodologySnapshot.calculationMode || 'easa_regulatory');
+  const calculationModeLabel = getCalculationModeLabel(calculationMode);
+  const effectiveConfidence = calculationMode === 'easa_regulatory' ? 95 : requestedConfidence;
   const selectedPopulationLabel = getPopulationLabel(selectedPopulation);
 
   const surveyPax = allMeasurements.filter((m) => m.surveyId === survey.id);
   const surveyBags = allBaggage.filter((b) => b.surveyId === survey.id);
+  const weighingUnitSummary = summarizeWeighingUnits(surveyPax);
+  const samplingProbabilityDisclosure = assessSamplingProbabilityDisclosure(surveyPax);
 
   // Core statistics using exact same selectors/engine as Statistical Analysis page
   const stats = analyzePassengerMeasurements(surveyPax, effectiveConfidence, 5, {
@@ -261,8 +292,22 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
   }
 
   limitations.push(
-    `Statistical assumptions: Confidence intervals (${effectiveConfidence}% Student's t) assume independent passenger sampling unless cluster-adjusted inference is performed separately.`
+    `Calculation mode: ${calculationModeLabel} · Regulatory edition: ${methodologySnapshot.regulatoryEdition || EASA_REGULATORY_CONSTANTS.regulatoryEdition}.`
   );
+  limitations.push(
+    `Statistical assumptions: Confidence intervals (${effectiveConfidence}% Student's t, unadjusted SE = SD / √n) assume independent passenger sampling; no cluster-adjusted confidence interval has been computed.`
+  );
+  limitations.push(
+    `Sampling probabilities: ${samplingProbabilityDisclosure.disclosureNote}`
+  );
+  if (
+    weighingUnitSummary.pairedAdultInfantUnits > 0 ||
+    weighingUnitSummary.legacyStandaloneInfantUnits > 0
+  ) {
+    limitations.push(
+      `Infant / weighing-unit handling: ${weighingUnitSummary.pairedAdultInfantUnits} paired adult-infant unit(s) (${weighingUnitSummary.totalPairedInfants} infant(s) weighed with accompanying adult) and ${weighingUnitSummary.legacyStandaloneInfantUnits} legacy standalone infant record(s) flagged for review. No infant mass is invented or subtracted.`
+    );
+  }
 
   if (stats.confidenceInterval.clusterWarning) {
     limitations.push(
@@ -393,6 +438,8 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
     mappedExclusionCount: evidencePackage.exclusionMapping.totalEntries,
     telemetryCaptureCount: evidencePackage.telemetry.totalSyncedMeasurements,
     telemetryProvenance: evidencePackage.telemetry.provenance,
+    calculationMode,
+    regulatoryEdition: methodologySnapshot.regulatoryEdition || EASA_REGULATORY_CONSTANTS.regulatoryEdition,
   };
 
   return {
@@ -432,5 +479,18 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
     checklist,
     includeDemoBanner,
     evidencePackage,
+    calculationMode,
+    calculationModeLabel,
+    weighingUnitSummary,
+    samplingProbabilityDisclosure,
+    regulatoryProvenance: {
+      framework: methodologySnapshot.frameworkName,
+      regulatoryRefs: EASA_REGULATORY_CONSTANTS.regulatoryRefs,
+      regulatoryEdition: methodologySnapshot.regulatoryEdition || EASA_REGULATORY_CONSTANTS.regulatoryEdition,
+      methodologyVersion: survey.methodologyVersion || methodologySnapshot.version,
+      calculationModeLabel,
+      authorityNotice:
+        'Software-generated survey evidence only; competent authority review remains pending and is never automated.',
+    },
   };
 }

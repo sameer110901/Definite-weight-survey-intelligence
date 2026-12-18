@@ -2,8 +2,11 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Cloud,
+  Database,
   Download,
   Lock,
+  RefreshCw,
   RotateCcw,
   Save,
   Shield,
@@ -12,6 +15,11 @@ import {
 import { useAppStore, ROLE_PERMISSIONS } from '../store/useAppStore';
 import type { UserRole } from '../types/domain';
 import { StatusLabel } from '../components/InfoTooltip';
+import {
+  buildLocalWorkspaceBackupJson,
+  detectLocalWorkspaces,
+  type DetectedLocalWorkspace,
+} from '../storage/localMigration';
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -30,6 +38,32 @@ export const SettingsPage: React.FC = () => {
   const [savedMsg, setSavedMsg] = useState('');
   const [importError, setImportError] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
+  const [storageStatus, setStorageStatus] = useState<{
+    mode: string;
+    supabaseConfigured: boolean;
+    authConfigured: boolean;
+    message: string;
+    missingEnvVars: string[];
+  } | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [localWorkspaces, setLocalWorkspaces] = useState<DetectedLocalWorkspace[]>([]);
+  const [targetOrgId, setTargetOrgId] = useState(state.organisation.iataCode ? `org-${state.organisation.iataCode.toLowerCase()}` : '');
+
+  const refreshStorageAndLocal = () => {
+    setStorageLoading(true);
+    if (typeof window !== 'undefined') {
+      setLocalWorkspaces(detectLocalWorkspaces(window.localStorage));
+    }
+    fetch('/api/storage/status', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Status check failed'))))
+      .then((json) => setStorageStatus(json))
+      .catch(() => setStorageStatus(null))
+      .finally(() => setStorageLoading(false));
+  };
+
+  useEffect(() => {
+    refreshStorageAndLocal();
+  }, []);
 
   // Sync local form drafts whenever store resets or workspace backup is imported
   useEffect(() => {
@@ -82,6 +116,20 @@ export const SettingsPage: React.FC = () => {
       }
     };
     reader.readAsText(file);
+  };
+
+  const handleDownloadDetectedBackup = (ws: DetectedLocalWorkspace) => {
+    const content = ws.validJson
+      ? buildLocalWorkspaceBackupJson(ws.rawPayload, ws.key, ws.schemaVersion)
+      : ws.rawPayload;
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `definite-weight-${ws.key}-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showNotice(`Downloaded backup archive for "${ws.key}". Local storage was preserved.`);
   };
 
   return (
@@ -424,6 +472,153 @@ export const SettingsPage: React.FC = () => {
             </label>
           </div>
         </div>
+      </section>
+
+      {/* Cloud Storage, Sync & Local-to-Cloud Migration */}
+      <section
+        id="cloud-storage-migration"
+        className="rounded-lg border border-[#E2E8F0] bg-white p-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Cloud className="h-4 w-4 text-[#2463A6]" />
+              <h2 className="text-base font-semibold text-[#172B3A]">
+                Cloud Storage, Sync &amp; Local-to-Cloud Migration
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Inspect live server storage status, verify local browser workspace checksums, download an archival JSON backup, and review prerequisites for migrating to Supabase PostgreSQL.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={refreshStorageAndLocal}
+            disabled={storageLoading}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-[#F5F7FA] px-3 py-1.5 text-xs font-medium text-[#172B3A] hover:bg-[#EAF2FA] disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${storageLoading ? 'animate-spin' : ''}`} />
+            <span>Refresh Status</span>
+          </button>
+        </div>
+
+        <div
+          className={`mt-4 rounded-md border px-3.5 py-2.5 text-xs ${
+            storageStatus?.supabaseConfigured
+              ? 'border-sky-200 bg-sky-50 text-[#10243A]'
+              : 'border-amber-200 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <div className="font-semibold">
+            {storageStatus?.supabaseConfigured
+              ? 'Supabase PostgreSQL Configured (Authentication Required)'
+              : 'DEMO — Local Browser Storage Only (Central Database Not Configured)'}
+          </div>
+          <p className="mt-1 text-[11px] leading-relaxed">
+            {storageStatus?.message ||
+              'Unable to confirm server storage status. Treat all current edits as local to this browser only.'}
+          </p>
+          {storageStatus && storageStatus.missingEnvVars.length > 0 && (
+            <p className="mt-1 font-mono text-[11px]">
+              Missing server env vars: {storageStatus.missingEnvVars.join(', ')}
+            </p>
+          )}
+        </div>
+
+        {/* Detected Local Workspaces */}
+        <div className="mt-4">
+          <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#172B3A]">
+            <Database className="h-3.5 w-3.5 text-[#2463A6]" />
+            <span>Detected Local Browser Workspaces ({localWorkspaces.length})</span>
+          </h3>
+          {localWorkspaces.length === 0 ? (
+            <p className="mt-1.5 text-xs text-[#64748B]">
+              No saved workspace keys found in this browser&apos;s localStorage yet.
+            </p>
+          ) : (
+            <div className="mt-2 overflow-x-auto">
+              <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B]">
+                    <th className="py-2 pr-3">Storage Key</th>
+                    <th className="py-2 pr-3">Schema</th>
+                    <th className="py-2 pr-3">Records</th>
+                    <th className="py-2 pr-3">SHA-256 Checksum</th>
+                    <th className="py-2 text-right">Archive</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0]">
+                  {localWorkspaces.map((ws) => (
+                    <tr key={ws.key}>
+                      <td className="py-2.5 pr-3 font-mono text-[11px] text-[#10243A]">
+                        {ws.key}
+                        {!ws.validJson && (
+                          <span className="ml-2 text-[#C74646]">(Malformed JSON)</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 pr-3">v{ws.schemaVersion}</td>
+                      <td className="py-2.5 pr-3 text-[#64748B]">
+                        {ws.validJson
+                          ? `${ws.recordCounts.surveys} surveys · ${ws.recordCounts.passengerMeasurements} pax · ${ws.recordCounts.devices} devices`
+                          : ws.parseError}
+                      </td>
+                      <td className="py-2.5 pr-3 font-mono text-[11px] text-[#64748B]">
+                        {ws.checksumSha256 ? `${ws.checksumSha256.slice(0, 16)}…` : 'Unavailable'}
+                      </td>
+                      <td className="py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadDetectedBackup(ws)}
+                          className="inline-flex items-center gap-1 rounded border border-[#E2E8F0] bg-[#F5F7FA] px-2.5 py-1 text-[11px] font-medium text-[#172B3A] hover:bg-[#EAF2FA]"
+                        >
+                          <Download className="h-3 w-3 text-[#2463A6]" />
+                          <span>Backup JSON</span>
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Cloud Migration Action (Strictly Gated) */}
+        <div className="mt-4 flex flex-wrap items-end justify-between gap-3 rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+          <div className="min-w-[220px] flex-1">
+            <label
+              htmlFor="migration-org-id"
+              className="mb-1 block text-[11px] font-semibold text-[#172B3A]"
+            >
+              Target Organisation ID (for authorised Supabase migration)
+            </label>
+            <input
+              id="migration-org-id"
+              type="text"
+              value={targetOrgId}
+              onChange={(e) => setTargetOrgId(e.target.value)}
+              placeholder="e.g. org-lh"
+              className="w-full max-w-xs rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 font-mono text-xs"
+            />
+          </div>
+          <button
+            type="button"
+            disabled
+            title="Live cloud migration requires Supabase server configuration and an authenticated Bearer session."
+            className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-md bg-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-600"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            <span>
+              {storageStatus?.supabaseConfigured
+                ? 'Migrate to Cloud (Sign-In Required)'
+                : 'Migrate to Cloud (Unavailable in Demo Mode)'}
+            </span>
+          </button>
+        </div>
+
+        <p className="mt-3 text-[11px] leading-relaxed text-[#64748B]">
+          <strong>Optimistic Locking &amp; Offline Policy:</strong> Concurrent cloud writes are protected by revision checks (<code className="font-mono">HTTP 409</code> on conflict) and idempotent SHA-256 migration tracking. Unsynchronised offline edits stay local and are never labelled saved to cloud. Local browser storage is never deleted automatically.
+        </p>
       </section>
 
       {/* Data Minimisation & Privacy */}
