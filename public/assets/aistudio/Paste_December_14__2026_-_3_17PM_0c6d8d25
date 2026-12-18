@@ -1,0 +1,1307 @@
+# MASTER BUILD PROMPT — DEFINITE WEIGHT™ SURVEY INTELLIGENCE ENGINE
+
+## 1. Your role
+
+Act as a senior product architect, aviation operations specialist, full-stack engineer, data scientist and enterprise UX designer.
+
+Build a complete, functional web application called:
+
+**Definite Weight™ — Survey Intelligence Engine**
+
+The application is an aviation-focused software platform designed to help airlines plan, conduct, monitor, analyse and document passenger-weight and checked-baggage surveys.
+
+This is not a generic analytics dashboard. It should feel like a professional aviation technology product that could be demonstrated to airline operations teams, Weight & Balance specialists, Flight Operations Engineering teams and regulatory stakeholders.
+
+Build the actual application with working interactions, calculations, navigation, data tables, charts and export functionality. Do not deliver only a static design or landing page.
+
+---
+
+# 2. Product vision
+
+Airlines use standard passenger-weight assumptions when calculating aircraft weight and balance.
+
+However, passenger-weight distributions can vary across markets, routes, seasons, passenger populations and travel patterns.
+
+Airlines may need representative survey data to evaluate whether revised standard passenger masses are appropriate under their applicable regulatory framework.
+
+Definite Weight aims to simplify this process through a structured software platform.
+
+The application should enable an airline to:
+
+1. Create a passenger-weight survey.
+2. Define its operational scope and sampling strategy.
+3. Calculate required sample sizes.
+4. Organise data collection across flights, dates, routes and seasons.
+5. Import or manually enter measurements.
+6. Validate measurement records and identify data-quality issues.
+7. Perform statistical analysis.
+8. Evaluate whether the collected sample meets configured survey requirements.
+9. Generate an auditable survey report.
+10. Export the results for internal review and regulatory submission preparation.
+
+**Core positioning:**
+
+"An intelligent survey management and statistical validation platform for aviation passenger-weight data."
+
+Do not position the application as an aircraft weighing system or as a certified regulatory approval tool.
+
+---
+
+# 3. Technology and implementation requirements
+
+Build a modern responsive web application using:
+
+- React
+- TypeScript
+- Tailwind CSS
+- Reusable component architecture
+- Lucide icons
+- A reliable charting library
+- Local persistence for demonstration data
+- CSV import and export
+- PDF report generation
+
+Use a modular architecture. Keep calculations, validation rules, UI components and data models separate.
+
+The application must work with demonstration data without requiring an external API key.
+
+Do not make external API calls just to populate the demo.
+
+If a backend or database is not configured, implement a functional local-data mode using browser storage and clearly identify it as a demonstration environment.
+
+Do not simulate a successful integration with an airline system or an external regulatory authority.
+
+---
+
+# 4. Design system and visual identity
+
+Create a premium aviation enterprise interface.
+
+## Design direction
+
+The interface should combine:
+
+- Modern aviation technology.
+- Enterprise SaaS.
+- Financial analytics dashboards.
+- Clean operational software.
+- Professional data visualisation.
+
+Avoid the appearance of a generic admin template.
+
+## Colour palette
+
+Use the following palette:
+
+- Primary navy: #10243A
+- Deep navy: #0B1726
+- Aviation blue: #2463A6
+- Light blue: #EAF2FA
+- Background: #F5F7FA
+- White: #FFFFFF
+- Primary text: #172B3A
+- Secondary text: #64748B
+- Borders: #E2E8F0
+- Success: #16845B
+- Warning: #D98B20
+- Error: #C74646
+
+Use colour consistently. Do not use excessive gradients, neon colours, decorative illustrations or unnecessary animations.
+
+## Typography
+
+Use Inter or a similar modern sans-serif font.
+
+Typography hierarchy:
+
+- Page headings: 24–28 px.
+- Section headings: 16–20 px.
+- Body text: 13–15 px.
+- Metadata and table labels: 11–12 px.
+
+## Layout
+
+Desktop:
+- Fixed left navigation sidebar, approximately 250 px.
+- Top navigation bar.
+- Main content area with generous spacing.
+- Cards with subtle borders and minimal shadows.
+- Responsive charts and data tables.
+
+Mobile:
+- Collapsible navigation.
+- Stacked cards.
+- Horizontally scrollable tables.
+- Usable forms and controls.
+
+Use a consistent spacing system, clear alignment, restrained rounded corners and excellent readability.
+
+The application should look credible in a presentation to Lufthansa, another airline or an aviation technology investor.
+
+---
+
+# 5. Main application navigation
+
+Create the following sidebar navigation:
+
+1. Overview
+2. Survey Projects
+3. Sampling Planner
+4. Data Collection
+5. Data Quality
+6. Statistical Analysis
+7. Compliance & Evidence
+8. Reports
+9. Settings
+
+At the bottom:
+
+- Organisation: Definite Weight
+- Environment: Demo Workspace
+- User profile
+- Help & Documentation
+
+Each navigation item must open a functional page.
+
+---
+
+# 6. Overview dashboard
+
+Create an executive overview dashboard.
+
+## Header
+
+Title: Survey Intelligence
+
+Subtitle: Manage passenger-weight surveys, validate data and generate statistical evidence.
+
+Primary button: **+ Create New Survey**
+
+Secondary button: Import Data
+
+## KPI cards
+
+Display:
+
+1. Active Surveys
+2. Total Passengers Recorded
+3. Sample Completion
+4. Data Quality Score
+5. Surveys Requiring Attention
+
+Each card should have:
+- Main value.
+- Supporting description.
+- Relevant icon.
+- Appropriate status indicator.
+
+All figures must come from the application's dataset.
+
+## Main dashboard visualisations
+
+### A. Survey Progress
+
+Display each active survey with:
+- Survey name.
+- Route or market.
+- Target sample.
+- Actual sample.
+- Completion percentage.
+- Status.
+
+Use progress bars.
+
+### B. Passenger Weight Distribution
+
+Create a histogram showing passenger-weight distribution.
+
+Include:
+- Weight range.
+- Number of observations.
+- Mean.
+- Median.
+- Standard deviation.
+
+### C. Survey Coverage
+
+Visualise the number of measurements collected by:
+- Route.
+- Flight.
+- Date.
+- Direction.
+- Passenger category.
+
+### D. Recent Activity
+
+Show:
+- Survey created.
+- Data imported.
+- Measurement flagged.
+- Quality review completed.
+- Report generated.
+
+### E. Attention Required
+
+Show actionable warnings, such as:
+- Insufficient sample size.
+- Missing flight information.
+- Unverified scale calibration.
+- Excessive duplicate records.
+- Missing departure or arrival coverage.
+
+Every dashboard figure must be calculated from actual application records, not hardcoded independently.
+
+---
+
+# 7. Survey Projects
+
+Create a central survey-management module.
+
+Users must be able to create, edit, duplicate, archive and delete survey projects.
+
+## Create survey workflow
+
+Use a multi-step wizard with a clear progress indicator.
+
+### Step 1 — Survey Information
+
+Fields:
+
+- Survey name.
+- Airline or organisation.
+- Survey reference ID.
+- Survey description.
+- Survey owner.
+- Responsible department.
+- Survey start date.
+- Survey end date.
+- Survey type.
+
+Survey types:
+
+- Passenger Weight Survey
+- Checked Baggage Survey
+- Combined Passenger and Baggage Survey
+
+### Step 2 — Operational Scope
+
+Fields:
+
+- Origin airport.
+- Destination airport.
+- Route.
+- Departure or arrival direction.
+- Aircraft type.
+- Aircraft seating capacity.
+- Cabin configuration.
+- Flight category.
+- Operating season.
+
+Allow users to define multiple routes and flight groups where appropriate.
+
+Do not assume that different routes or markets are statistically interchangeable.
+
+### Step 3 — Passenger Categories
+
+Allow the survey administrator to configure:
+
+- All-adult passenger sample.
+- Male passenger sample.
+- Female passenger sample.
+- Children.
+- Other operational categories where applicable.
+
+Provide an explanation of the categories used by the selected regulatory methodology.
+
+Do not force users to collect gender information if the survey design does not require it.
+
+### Step 4 — Measurement Method
+
+Options:
+
+- Calibrated static weighing scale.
+- Validated dynamic weighing system.
+- Approved external measurement dataset.
+- Manual data entry.
+
+Record:
+
+- Device ID.
+- Manufacturer.
+- Model.
+- Measurement unit.
+- Maximum capacity.
+- Graduation or resolution.
+- Accuracy specification.
+- Calibration date.
+- Calibration certificate reference.
+- Calibration expiry date.
+
+Flag measurement devices that do not meet the configured survey requirements.
+
+A dynamic weighing mat must not automatically be considered equivalent to an approved static scale.
+
+### Step 5 — Review and Create
+
+Display a complete summary.
+
+Allow the user to confirm the survey and generate its project workspace.
+
+---
+
+# 8. Sampling Planner — Core Intelligence Module
+
+This is one of the most important parts of the product.
+
+Create an interactive sampling calculator that helps survey planners estimate the required number of passenger measurements.
+
+## A. Input parameters
+
+Allow the user to enter:
+
+- Aircraft seating capacity.
+- Expected passenger count.
+- Estimated average passenger mass.
+- Estimated standard deviation.
+- Desired confidence level.
+- Target relative accuracy.
+- Survey population.
+- Passenger category.
+- Number of routes.
+- Expected flights.
+- Expected passengers per flight.
+
+Provide editable defaults for demonstration purposes.
+
+## B. Regulatory sampling framework
+
+Include a configurable EASA CAT.POL.MAB.100(e) methodology reference.
+
+For applicable aircraft with 40 or more passenger seats, include a minimum sample requirement of 2,000 passengers.
+
+For aircraft with fewer than 40 passenger seats, include a minimum of 50 times the passenger seating capacity.
+
+The required sample must be the greater of:
+
+1. The calculated statistical sample requirement based on the pilot survey and specified accuracy requirements.
+2. The applicable regulatory minimum.
+
+The application should support the statistical sample calculation using:
+
+n = (z × s / E)²
+
+Where:
+
+- n = estimated sample size.
+- z = confidence-level critical value.
+- s = estimated standard deviation.
+- E = permitted absolute margin of error.
+
+For a relative accuracy target r:
+
+E = r × estimated mean.
+
+Display the calculation transparently.
+
+Round the required sample size upwards.
+
+Use a configurable statistical method and clearly state its assumptions. Do not claim that this formula alone constitutes complete regulatory compliance.
+
+## C. Separate passenger-category requirements
+
+Where separate male and female averages are being calculated, provide separate sample calculations.
+
+Use a configurable 2% relative accuracy target for each category, compared with the 1% target for the all-adult average in the relevant EASA methodology.
+
+Clearly distinguish:
+
+- All-adult sample requirement.
+- Male sample requirement.
+- Female sample requirement.
+
+Show which requirement determines the final sampling target.
+
+Do not assume that the same observations automatically satisfy every category requirement without checking the actual category counts.
+
+## D. Sample allocation
+
+Allow the user to distribute the target sample across:
+
+- Routes.
+- Flights.
+- Departure dates.
+- Arrival dates.
+- Seasons.
+- Airport locations.
+- Passenger categories.
+
+Show a sample allocation table.
+
+Example:
+
+| Flight group | Planned flights | Target passengers |
+|---|---:|---:|
+| Route A | 10 | 500 |
+| Route B | 10 | 500 |
+| Route C | 10 | 500 |
+| Route D | 10 | 500 |
+
+These are illustrative allocations, not mandatory EASA flight counts.
+
+Allow users to adjust allocations manually.
+
+Show an alert when the allocation does not adequately represent the declared survey population.
+
+## E. Sampling planner output
+
+Display:
+
+- Minimum required sample.
+- Statistically calculated sample.
+- Planned sample.
+- Estimated number of flights.
+- Expected passengers per flight.
+- Sampling completion percentage.
+- Remaining observations required.
+
+Use clear status labels:
+
+- Not Started
+- Planning
+- In Progress
+- Target Reached
+- Review Required
+
+Include a button: **Save Sampling Plan**.
+
+---
+
+# 9. Data Collection
+
+Build a practical data-entry and import interface.
+
+Users should be able to add individual records or import a CSV file.
+
+## A. Individual measurement form
+
+Fields:
+
+- Measurement ID (automatically generated).
+- Survey ID.
+- Date.
+- Time.
+- Flight number.
+- Origin airport.
+- Destination airport.
+- Direction.
+- Aircraft type.
+- Passenger category.
+- Measured passenger mass.
+- Personal belongings included? Yes/No.
+- Hand baggage included? Yes/No.
+- Measurement device ID.
+- Operator ID.
+- Measurement location.
+- Calibration status.
+- Notes.
+
+Important:
+
+Passenger weight for the relevant EASA passenger survey methodology includes the passenger, clothing, personal belongings and hand baggage carried when entering the aircraft.
+
+Checked baggage must be captured separately.
+
+Do not combine checked baggage with passenger mass.
+
+Infants carried by an accompanying adult should follow the applicable survey methodology.
+
+## B. CSV import
+
+Create a CSV upload workflow.
+
+Required features:
+
+1. Upload CSV.
+2. Preview records.
+3. Map source columns to application fields.
+4. Validate field types.
+5. Identify missing mandatory values.
+6. Detect duplicate IDs.
+7. Identify invalid mass values.
+8. Preview errors and warnings.
+9. Allow the user to correct or exclude invalid rows.
+10. Import valid records.
+
+Provide a downloadable CSV template.
+
+## C. Data table
+
+Display all measurement records in a searchable, filterable table.
+
+Filters:
+
+- Survey.
+- Date.
+- Route.
+- Flight.
+- Passenger category.
+- Measurement device.
+- Data quality status.
+
+Users should be able to:
+- Open a record.
+- Edit a record.
+- Flag a record.
+- View its audit history.
+
+Never silently overwrite original measurement values.
+
+Preserve the original value and record every correction.
+
+---
+
+# 10. Data Quality Engine
+
+Create a dedicated data-quality module.
+
+The purpose is to detect unreliable, incomplete or inconsistent records before statistical analysis.
+
+## Validation rules
+
+### A. Missing information
+
+Flag:
+- Missing flight number.
+- Missing date.
+- Missing route.
+- Missing passenger category when required.
+- Missing measured mass.
+- Missing measurement device.
+- Missing calibration information.
+
+### B. Measurement validation
+
+Flag:
+- Zero or negative mass.
+- Implausible mass values.
+- Values outside configured survey limits.
+- Incorrect measurement units.
+- Excessive decimal precision.
+- Device capacity exceeded.
+- Measurement resolution or accuracy not meeting configured requirements.
+
+Use configurable plausibility thresholds.
+
+Do not automatically delete or reject an observation solely because it is statistically unusual.
+
+### C. Duplicate detection
+
+Detect:
+- Duplicate measurement IDs.
+- Exact duplicate records.
+- Potential duplicate observations from the same flight and time window.
+
+Mark potential duplicates for manual review.
+
+### D. Calibration checks
+
+Flag:
+- Missing calibration certificate.
+- Expired calibration.
+- Device not registered.
+- Device specifications not meeting configured requirements.
+
+### E. Survey representativeness
+
+Monitor:
+- Route coverage.
+- Direction coverage.
+- Seasonal coverage.
+- Flight coverage.
+- Passenger category coverage.
+- Distribution across survey dates.
+
+Flag overrepresentation or underrepresentation.
+
+### F. Data Quality Score
+
+Calculate a transparent score using configurable weighted components:
+
+- Completeness.
+- Validity.
+- Uniqueness.
+- Calibration status.
+- Survey coverage.
+
+Display:
+- Overall score.
+- Individual component scores.
+- Failed validation rules.
+- Warnings.
+- Recommended corrective actions.
+
+Do not let a high quality score override a failed regulatory sampling requirement.
+
+Create a detailed quality-issue table with:
+
+- Issue ID.
+- Measurement ID.
+- Issue category.
+- Severity.
+- Description.
+- Recommended action.
+- Review status.
+
+Severity levels:
+
+- Critical
+- High
+- Medium
+- Low
+
+---
+
+# 11. Statistical Analysis Engine
+
+This is the analytical heart of the application.
+
+All results must be calculated from the selected survey's valid records.
+
+Never generate random analytical results or hardcode chart values.
+
+## A. Descriptive statistics
+
+Calculate:
+
+- Number of valid observations.
+- Mean.
+- Median.
+- Mode where meaningful.
+- Minimum.
+- Maximum.
+- Range.
+- Standard deviation.
+- Variance.
+- Standard error.
+- Coefficient of variation.
+- Confidence intervals.
+
+Show the statistical formulas and assumptions in a collapsible methodology section.
+
+## B. Passenger-weight distribution
+
+Generate:
+
+- Histogram.
+- Box plot.
+- Density or distribution visualisation.
+- Cumulative distribution chart.
+
+Allow filtering by:
+
+- Route.
+- Flight.
+- Direction.
+- Date.
+- Season.
+- Passenger category.
+
+## C. Route comparison
+
+Compare different routes using:
+
+- Mean passenger mass.
+- Standard deviation.
+- Sample size.
+- Confidence interval.
+- Difference in average mass.
+- Sample coverage.
+
+Allow the user to select two or more routes.
+
+Clearly warn when sample sizes, survey periods or population characteristics differ.
+
+Do not conclude that route-specific standard masses are justified based on a simple difference in observed means.
+
+## D. Directional comparison
+
+Compare:
+
+- Outbound flights.
+- Inbound flights.
+
+Show differences in sample composition and passenger-weight statistics.
+
+## E. Seasonal comparison
+
+Allow comparison across:
+
+- Winter.
+- Spring.
+- Summer.
+- Autumn.
+
+Show how passenger-weight distributions and sample coverage vary.
+
+## F. Statistical confidence
+
+For each reported mean, show:
+
+- Sample size.
+- Mean.
+- Standard deviation.
+- Standard error.
+- Confidence level.
+- Confidence interval.
+- Relative margin of error.
+
+Use a clearly documented confidence-interval method.
+
+For simple independent observations, a suitable t-based interval may be used. If observations are clustered by flight, explain the independence assumption and provide a warning that a cluster-aware analysis may be required.
+
+Do not describe a confidence interval as proof of representativeness.
+
+## G. Sample sufficiency
+
+Create a clear analysis panel showing:
+
+- Required sample.
+- Actual valid sample.
+- Sample completion.
+- Statistical accuracy achieved.
+- Category-specific sample sufficiency.
+- Outstanding requirements.
+
+Display separate outcomes:
+
+- Statistical target reached.
+- Regulatory minimum reached.
+- Coverage review completed.
+- Final review pending.
+
+A survey must not receive an automatic "Regulator Approved" status.
+
+---
+
+# 12. Checked Baggage Survey Module
+
+Create a separate analysis area for checked baggage.
+
+Do not combine baggage measurements with passenger and hand-baggage measurements.
+
+Capture:
+
+- Baggage ID.
+- Flight.
+- Route.
+- Date.
+- Weight.
+- Number of bags per passenger where available.
+- Departure or arrival location.
+- Measurement device.
+- Calibration status.
+
+Provide:
+
+- Average checked-baggage weight.
+- Median.
+- Standard deviation.
+- Distribution.
+- Sample size.
+- Confidence interval.
+- Route comparison.
+- Departure versus arrival comparison.
+
+Include the relevant EASA checked-baggage survey reference, including its 1% relative accuracy target and 2,000-piece minimum where applicable.
+
+Make the passenger and checked-baggage sampling requirements separate configurable controls.
+
+---
+
+# 13. Compliance & Evidence Centre
+
+Build a professional regulatory evidence workspace.
+
+Use the EASA Air Operations framework as the default reference.
+
+Display:
+
+**Regulatory reference: EASA CAT.POL.MAB.100(e) and associated AMC/GM**
+
+The interface should help users prepare evidence for internal and regulatory review.
+
+## Evidence checklist
+
+Include:
+
+1. Survey objective documented.
+2. Survey population defined.
+3. Sampling methodology documented.
+4. Pilot survey completed.
+5. Sample size calculation recorded.
+6. Routes and flights documented.
+7. Measurement devices registered.
+8. Calibration evidence available.
+9. Measurement procedures documented.
+10. Data-quality checks completed.
+11. Statistical analysis completed.
+12. Survey representativeness assessed.
+13. Results reviewed.
+14. Responsible person identified.
+15. Final evidence report generated.
+
+Allow each item to be marked:
+
+- Not Started
+- In Progress
+- Completed
+- Not Applicable
+
+Allow supporting documents to be attached or referenced.
+
+## Regulatory guidance panel
+
+Include educational explanations of the following:
+
+### Revised standard passenger masses
+
+Explain that an operator may use alternative standard masses when the applicable regulatory conditions and survey methodology are satisfied.
+
+### 84 kg all-adult standard mass
+
+Explain that 84 kg is an EASA all-adult standard mass available under specified conditions for eligible aircraft operations.
+
+It is not a special Asian-route average.
+
+It includes the passenger and applicable hand baggage/personal effects as defined by the methodology. Checked baggage is treated separately.
+
+### 84% rule
+
+Provide a separate educational explanation of the alternative male/female ratio provision.
+
+It must not be confused with:
+- 84 kg.
+- Measurement accuracy.
+- Survey sample completion.
+
+Explain that the applicable provision involves representative flight data and at least 100 flights for the specified ratio assessment.
+
+Do not automatically apply this rule to every survey.
+
+### Survey location
+
+Explain that passenger measurements should be taken as close as practicable to the aircraft, where changes in carried belongings are unlikely before boarding.
+
+### Approval and limitations
+
+Display this notice:
+
+"Definite Weight provides survey planning, statistical analysis and evidence-management tools. Final acceptance of revised standard masses and operational implementation remain subject to the operator's approved procedures and the applicable competent authority."
+
+Provide links to the official EASA regulatory material in the application's reference section. If live links cannot be verified, show the document title and reference without inventing a URL.
+
+---
+
+# 14. Reports and Export Centre
+
+Allow users to generate a professional survey report.
+
+The report should have the following structure:
+
+## Cover Page
+
+- Definite Weight branding.
+- Survey title.
+- Airline or organisation.
+- Survey reference.
+- Reporting period.
+- Date generated.
+- Version number.
+
+## Section 1 — Executive Summary
+
+- Survey purpose.
+- Survey scope.
+- Routes covered.
+- Total observations.
+- Key findings.
+- Sample sufficiency status.
+
+## Section 2 — Methodology
+
+- Sampling methodology.
+- Confidence level.
+- Accuracy target.
+- Sample-size calculation.
+- Survey dates.
+- Flight coverage.
+- Measurement method.
+- Measurement device details.
+
+## Section 3 — Data Quality
+
+- Total imported records.
+- Valid records.
+- Excluded records.
+- Duplicate records.
+- Missing data.
+- Calibration issues.
+- Data quality score.
+
+## Section 4 — Statistical Results
+
+- Mean.
+- Median.
+- Standard deviation.
+- Confidence intervals.
+- Distribution charts.
+- Route comparisons.
+- Directional comparisons.
+- Seasonal comparisons.
+
+## Section 5 — Checked Baggage
+
+Include a separate section when baggage data exists.
+
+## Section 6 — Limitations
+
+Document:
+- Sampling limitations.
+- Population coverage.
+- Missing information.
+- Assumptions.
+- Statistical limitations.
+- Outstanding validation.
+
+## Section 7 — Compliance Evidence
+
+Show the checklist and its completion status.
+
+## Section 8 — Conclusion
+
+Generate a factual summary of the findings.
+
+Do not automatically recommend a revised standard mass.
+
+Do not state that the report is approved by EASA or any airline authority.
+
+## Export options
+
+- PDF report.
+- CSV dataset.
+- Excel-compatible dataset.
+- Statistical summary.
+- Sampling plan.
+- Data-quality report.
+
+Reports should include a generation timestamp, survey ID, version number and methodology version.
+
+---
+
+# 15. Settings and Administration
+
+Include:
+
+- Organisation profile.
+- User management.
+- Roles and permissions.
+- Regulatory methodology settings.
+- Statistical defaults.
+- Measurement units.
+- Data retention settings.
+- Audit history.
+- Export preferences.
+
+Roles:
+
+- Administrator.
+- Survey Manager.
+- Data Collector.
+- Data Analyst.
+- Reviewer.
+
+Use role-based permissions in the application structure.
+
+---
+
+# 16. Data architecture
+
+Create a clean and extensible data model.
+
+Core entities:
+
+1. Organisation
+2. User
+3. Survey
+4. SurveyRoute
+5. Flight
+6. Aircraft
+7. MeasurementDevice
+8. CalibrationRecord
+9. PassengerMeasurement
+10. BaggageMeasurement
+11. SamplingPlan
+12. DataQualityIssue
+13. StatisticalAnalysis
+14. ComplianceChecklist
+15. EvidenceDocument
+16. GeneratedReport
+17. AuditEvent
+
+Every measurement should be linked to a survey.
+
+Where applicable, every measurement should be linked to a flight, route and measurement device.
+
+Use unique identifiers.
+
+Preserve the original data and maintain a separate correction history.
+
+Use a versioned methodology configuration so that a future change in regulatory requirements does not silently alter previous survey calculations.
+
+---
+
+# 17. Privacy, security and auditability
+
+Design the application around data minimisation.
+
+Important requirements:
+
+- Do not require passenger names.
+- Do not require passport numbers.
+- Do not require booking references.
+- Do not require biometric identifiers.
+- Do not display identifiable passenger information.
+- Use pseudonymous measurement IDs.
+- Avoid linking weight measurements to identifiable passenger profiles.
+- Restrict access based on user roles.
+- Record data edits and deletions in the audit history.
+- Provide data-retention controls.
+- Provide secure import and export workflows.
+
+For the MVP, use synthetic passenger data only.
+
+Do not claim GDPR compliance or enterprise security certification without an actual implementation and independent assessment.
+
+---
+
+# 18. Demonstration dataset
+
+Populate the application with realistic but entirely synthetic demonstration data.
+
+Create three example survey projects:
+
+### Survey A — Munich to Bangkok
+
+- Route: MUC–BKK.
+- Aircraft: Widebody.
+- Survey type: Passenger Weight Survey.
+- Status: In Progress.
+
+### Survey B — Munich to Shanghai
+
+- Route: MUC–PVG.
+- Aircraft: Widebody.
+- Survey type: Passenger Weight Survey.
+- Status: Planning.
+
+### Survey C — Munich to Beijing
+
+- Route: MUC–PEK.
+- Aircraft: Widebody.
+- Survey type: Combined Passenger and Baggage Survey.
+- Status: Review Required.
+
+Use plausible synthetic measurements and flight records.
+
+Clearly label every example as:
+
+**"DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS"**
+
+Do not present these figures as actual Lufthansa passenger data.
+
+Create enough synthetic records to demonstrate:
+- Statistical calculations.
+- Histograms.
+- Route comparisons.
+- Sample completion.
+- Duplicate detection.
+- Missing-data warnings.
+- Calibration warnings.
+- Report generation.
+
+Make the demo dataset editable and resettable.
+
+---
+
+# 19. Key user experience requirements
+
+The application must be easy to understand for someone working in airline operations who is not a statistician.
+
+Provide:
+
+- Tooltips explaining technical terms.
+- Short explanations next to statistical metrics.
+- Clear validation messages.
+- Helpful empty states.
+- Confirmation dialogs for destructive actions.
+- Consistent button styles.
+- Loading and success states.
+- Search and filtering.
+- Breadcrumb navigation.
+- Contextual help.
+
+Use plain operational language.
+
+For example:
+
+Instead of only displaying "Standard Error", explain:
+
+"An estimate of how much the calculated sample mean may vary across repeated samples."
+
+Instead of only displaying "Relative Accuracy", explain:
+
+"How precise the estimated average is relative to the average passenger mass."
+
+Do not overload every page with regulatory text. Put detailed methodology explanations behind expandable information panels.
+
+---
+
+# 20. Critical engineering requirements
+
+These requirements are mandatory.
+
+1. All buttons must work.
+2. All forms must validate input.
+3. All navigation links must open the correct pages.
+4. All charts must use actual application data.
+5. All statistical results must be calculated dynamically.
+6. CSV imports must be validated before records are saved.
+7. Sample-size calculations must be transparent and reproducible.
+8. Filtering must update the visible data and analytical outputs.
+9. Reports must reflect the currently selected survey.
+10. The application must preserve data between page refreshes in demo mode.
+11. Empty states must be handled correctly.
+12. Do not create fake airline integrations.
+13. Do not claim regulatory approval.
+14. Clearly separate confirmed requirements, configurable assumptions and illustrative examples.
+15. Do not silently discard invalid data.
+16. Never allow the user to mistake synthetic data for real measurements.
+
+Do not sacrifice working functionality for visual appearance.
+
+---
+
+# 21. Development sequence
+
+Build the application in the following order:
+
+**Phase 1 — Foundation**
+- Design system.
+- Sidebar and navigation.
+- Dashboard.
+- Data models.
+- Synthetic dataset.
+- Local persistence.
+
+**Phase 2 — Survey Operations**
+- Survey creation wizard.
+- Survey management.
+- Sampling planner.
+- CSV import.
+- Manual data entry.
+
+**Phase 3 — Intelligence**
+- Data quality engine.
+- Statistical analysis.
+- Passenger distribution.
+- Route comparisons.
+- Checked baggage analysis.
+
+**Phase 4 — Evidence**
+- Compliance checklist.
+- Audit history.
+- Report generation.
+- PDF and CSV exports.
+
+**Phase 5 — Final Quality**
+- Responsive layout.
+- Validation.
+- Error handling.
+- Functional testing.
+- Consistency checks.
+- Performance optimisation.
+
+---
+
+# 22. Acceptance tests
+
+Before considering the application complete, verify the following scenarios:
+
+### Test 1 — Create a survey
+
+A user can create a MUC–BKK passenger-weight survey and see it on the dashboard.
+
+### Test 2 — Calculate sample size
+
+A user enters the aircraft seating capacity, estimated average, standard deviation, confidence level and relative accuracy.
+
+The application calculates the statistical requirement and compares it with the configured regulatory minimum.
+
+### Test 3 — Import measurements
+
+A user imports a CSV file, previews the records, maps the fields and imports valid measurements.
+
+### Test 4 — Detect data issues
+
+The application detects missing values, duplicates, implausible weights and calibration problems.
+
+### Test 5 — Analyse passenger weights
+
+The application calculates the mean, median, standard deviation, standard error and confidence interval from valid records.
+
+### Test 6 — Compare routes
+
+A user compares Bangkok, Shanghai and Beijing survey datasets and sees differences in average passenger mass and sample coverage.
+
+### Test 7 — Generate evidence
+
+A user completes the evidence checklist and generates a survey report.
+
+### Test 8 — Export data
+
+A user downloads the report and the underlying CSV dataset.
+
+### Test 9 — Preserve records
+
+After editing a measurement, the application retains the original value and records the correction in the audit history.
+
+### Test 10 — Refresh
+
+The application retains demonstration data after a browser refresh.
+
+Fix errors found during testing before declaring the application complete.
+
+---
+
+# 23. Final product standard
+
+The finished product should look and behave like an early-stage enterprise aviation software platform, not a student project or a static prototype.
+
+The design should be polished enough for a TUM incubator presentation and an initial product demonstration to airline stakeholders.
+
+Prioritise the following:
+
+1. Statistical correctness.
+2. Regulatory transparency.
+3. Data integrity.
+4. Operational usability.
+5. Professional interface.
+6. Extensibility for future hardware integration.
+
+The first version should focus on the Survey Intelligence Engine.
+
+Do not prematurely build real-time aircraft loading integration, biometric integration, aircraft weight-and-balance automation or live Weigh-In-Motion hardware connectivity.
+
+Keep the architecture ready for those future capabilities without pretending they already exist.
+
+**Start building the complete application now. First establish the design system and application architecture, then implement the modules in the specified development sequence. Do not stop after creating the dashboard.**

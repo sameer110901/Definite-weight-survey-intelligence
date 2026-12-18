@@ -1,0 +1,6 @@
+{
+  "name": "Definite Weight — Survey Intelligence Engine",
+  "description": "An intelligent survey management, statistical validation, and compliance evidence platform for aviation passenger-weight and checked-baggage surveys.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

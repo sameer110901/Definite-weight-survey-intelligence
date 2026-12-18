@@ -1,0 +1,197 @@
+import type {
+  AnalysisPopulation,
+  BaggageMeasurement,
+  DataQualityIssue,
+  Direction,
+  IssueOverrideRecord,
+  MeasurementDevice,
+  MeasurementEligibilityResult,
+  PassengerMeasurement,
+  QualityThresholds,
+  Season,
+  Survey,
+} from '../types/domain';
+import {
+  buildEligibilityMap,
+  isAdultPassengerCategory,
+  matchesAnalysisPopulation,
+} from './eligibility';
+
+export interface WorkspaceIndexes {
+  surveysById: Map<string, Survey>;
+  devicesByDeviceId: Map<string, MeasurementDevice>;
+  passengersBySurveyId: Map<string, PassengerMeasurement[]>;
+  passengersByRoute: Map<string, PassengerMeasurement[]>;
+  baggageBySurveyId: Map<string, BaggageMeasurement[]>;
+}
+
+export function createWorkspaceIndexes(
+  surveys: Survey[],
+  devices: MeasurementDevice[],
+  passengerMeasurements: PassengerMeasurement[],
+  baggageMeasurements: BaggageMeasurement[]
+): WorkspaceIndexes {
+  const surveysById = new Map(surveys.map((s) => [s.id, s]));
+  const devicesByDeviceId = new Map(devices.map((d) => [d.deviceId, d]));
+
+  const passengersBySurveyId = new Map<string, PassengerMeasurement[]>();
+  const passengersByRoute = new Map<string, PassengerMeasurement[]>();
+
+  for (const m of passengerMeasurements) {
+    const sArr = passengersBySurveyId.get(m.surveyId) || [];
+    sArr.push(m);
+    passengersBySurveyId.set(m.surveyId, sArr);
+
+    const rKey = m.routeCode || 'Unassigned';
+    const rArr = passengersByRoute.get(rKey) || [];
+    rArr.push(m);
+    passengersByRoute.set(rKey, rArr);
+  }
+
+  const baggageBySurveyId = new Map<string, BaggageMeasurement[]>();
+  for (const b of baggageMeasurements) {
+    const arr = baggageBySurveyId.get(b.surveyId) || [];
+    arr.push(b);
+    baggageBySurveyId.set(b.surveyId, arr);
+  }
+
+  return {
+    surveysById,
+    devicesByDeviceId,
+    passengersBySurveyId,
+    passengersByRoute,
+    baggageBySurveyId,
+  };
+}
+
+export function selectMeasurementsBySurvey(
+  measurements: PassengerMeasurement[],
+  surveyId: string,
+  index?: Map<string, PassengerMeasurement[]>
+): PassengerMeasurement[] {
+  if (index) return index.get(surveyId) || [];
+  return measurements.filter((m) => m.surveyId === surveyId);
+}
+
+export function selectMeasurementsByRoute(
+  measurements: PassengerMeasurement[],
+  routeCode: string,
+  index?: Map<string, PassengerMeasurement[]>
+): PassengerMeasurement[] {
+  if (index) return index.get(routeCode) || [];
+  return measurements.filter((m) => m.routeCode === routeCode);
+}
+
+export function selectMeasurementsByFlight(
+  measurements: PassengerMeasurement[],
+  flightNumber: string
+): PassengerMeasurement[] {
+  return measurements.filter((m) => m.flightNumber === flightNumber);
+}
+
+export function selectMeasurementsBySeason(
+  measurements: PassengerMeasurement[],
+  season: Season
+): PassengerMeasurement[] {
+  return measurements.filter((m) => m.season === season);
+}
+
+export function selectMeasurementsByDirection(
+  measurements: PassengerMeasurement[],
+  direction: Direction
+): PassengerMeasurement[] {
+  return measurements.filter((m) => m.direction === direction);
+}
+
+export function selectAdultMeasurements(
+  measurements: PassengerMeasurement[]
+): PassengerMeasurement[] {
+  return measurements.filter((m) => isAdultPassengerCategory(m.passengerCategory));
+}
+
+export function evaluateSurveyMeasurementEligibilities(
+  measurements: PassengerMeasurement[],
+  params: {
+    survey?: Survey;
+    devices: MeasurementDevice[];
+    thresholds: QualityThresholds;
+    issueOverrides?: Record<string, IssueOverrideRecord>;
+    issues?: DataQualityIssue[];
+  }
+): Map<string, MeasurementEligibilityResult> {
+  const devicesByDeviceId = new Map(params.devices.map((d) => [d.deviceId, d]));
+  const issuesByMeasurementId = new Map<string, DataQualityIssue[]>();
+  if (params.issues) {
+    for (const iss of params.issues) {
+      const arr = issuesByMeasurementId.get(iss.measurementId) || [];
+      arr.push(iss);
+      issuesByMeasurementId.set(iss.measurementId, arr);
+    }
+  }
+  return buildEligibilityMap(measurements, {
+    survey: params.survey,
+    devicesByDeviceId,
+    thresholds: params.thresholds,
+    issueOverrides: params.issueOverrides,
+    issuesByMeasurementId,
+  });
+}
+
+export function selectEligibleMeasurements(
+  measurements: PassengerMeasurement[],
+  eligibilityMap: Map<string, MeasurementEligibilityResult>,
+  basis: 'descriptive' | 'survey' = 'descriptive',
+  population?: AnalysisPopulation
+): PassengerMeasurement[] {
+  return measurements.filter((m) => {
+    const res = eligibilityMap.get(m.id);
+    if (!res) return false;
+    const baseOk = basis === 'survey' ? res.surveyEligible : res.descriptiveEligible;
+    if (!baseOk) return false;
+    if (population) {
+      return matchesAnalysisPopulation(m.passengerCategory, population);
+    }
+    return true;
+  });
+}
+
+export function selectSurveyEligibleMeasurements(
+  measurements: PassengerMeasurement[],
+  eligibilityMap: Map<string, MeasurementEligibilityResult>,
+  population: AnalysisPopulation = 'all_adults'
+): PassengerMeasurement[] {
+  return selectEligibleMeasurements(measurements, eligibilityMap, 'survey', population);
+}
+
+export function selectBaggageMeasurements(
+  baggageMeasurements: BaggageMeasurement[],
+  surveyId?: string,
+  includeExcluded = false
+): BaggageMeasurement[] {
+  return baggageMeasurements.filter((b) => {
+    if (surveyId && b.surveyId !== surveyId) return false;
+    if (!includeExcluded && (b.isExcluded || !Number.isFinite(b.weightKg) || b.weightKg <= 0)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function buildDatasetSnapshotRef(
+  surveyId: string,
+  passengerMeasurements: PassengerMeasurement[],
+  baggageMeasurements: BaggageMeasurement[],
+  eligibleCount: number
+): string {
+  const paxCount = passengerMeasurements.length;
+  const bagCount = baggageMeasurements.length;
+  const sum = passengerMeasurements.reduce(
+    (acc, m) => acc + (Number.isFinite(m.measuredMassKg) ? Math.round(m.measuredMassKg * 10) : 0),
+    0
+  );
+  const checksum = ((sum * 31 + paxCount * 17 + eligibleCount * 13 + bagCount * 7) >>> 0)
+    .toString(16)
+    .toUpperCase()
+    .padStart(6, '0');
+  return `${surveyId.toUpperCase()}-N${paxCount}-E${eligibleCount}-B${bagCount}-${checksum}`;
+}

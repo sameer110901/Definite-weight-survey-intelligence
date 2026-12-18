@@ -1,0 +1,1393 @@
+# DEFINITE WEIGHT™ — MASTER ENGINEERING CORRECTION & OPTIMISATION PROMPT
+
+## Mission
+
+You are taking over an existing React + TypeScript application:
+
+**Definite Weight™ — Survey Intelligence Engine**
+
+Your task is to conduct a comprehensive engineering improvement of the existing application.
+
+This is not a request to create a new application.
+
+You must inspect, correct, refactor, test and optimise the existing codebase while preserving its established design identity, navigation, working features and overall product direction.
+
+The objective is to transform the current prototype into a technically reliable aviation survey intelligence platform suitable for:
+
+- TUM incubator demonstrations.
+- Early-stage product validation.
+- Technical discussions with airline Weight & Balance teams.
+- Discussions with Flight Operations Engineering.
+- Future pilot-project development.
+
+The most important priorities are:
+
+1. Statistical accuracy.
+2. Measurement data integrity.
+3. Correct sampling calculations.
+4. Regulatory transparency.
+5. Consistency between modules.
+6. Efficient application architecture.
+7. Professional user experience.
+
+Do not prioritise adding more features over correcting the existing engineering.
+
+---
+
+# PART 1 — FIRST CONDUCT A CODEBASE AUDIT
+
+Before modifying anything, inspect the entire project.
+
+Pay particular attention to:
+
+- `src/engine/statistics.ts`
+- `src/engine/sampling.ts`
+- `src/engine/dataQuality.ts`
+- `src/engine/csv.ts`
+- `src/engine/pdfReport.ts`
+- `src/types/domain.ts`
+- `src/data/seedData.ts`
+- `src/store/useAppStore.tsx`
+- `src/pages/StatisticalAnalysisPage.tsx`
+- `src/pages/SamplingPlannerPage.tsx`
+- `src/pages/DataCollectionPage.tsx`
+- `src/pages/DataQualityPage.tsx`
+- `src/pages/ReportsPage.tsx`
+- `src/pages/OverviewPage.tsx`
+- `src/engine/engine.test.ts`
+- `package.json`
+
+Identify every component that uses passenger measurements, sample counts, data-quality statuses, statistical calculations or report-generation results.
+
+Create a dependency map so that corrections are applied consistently.
+
+Do not fix a calculation in one page while allowing another page to continue using the old calculation.
+
+### Mandatory implementation rule
+
+Do not simply explain what needs changing.
+
+Make the changes directly in the existing project.
+
+Do not return only recommendations, code snippets or an implementation plan.
+
+Complete the engineering work and test it.
+
+---
+
+# PART 2 — CREATE ONE CENTRAL MEASUREMENT ELIGIBILITY ENGINE
+
+## This is the highest-priority architectural correction.
+
+Currently, different parts of the application can interpret the same passenger measurement differently.
+
+For example, the statistical engine currently excludes records marked `isExcluded`, but can still include records that are flagged or have unresolved quality problems.
+
+This must be corrected.
+
+Create a dedicated engine module:
+
+`src/engine/eligibility.ts`
+
+The module must be the single source of truth for deciding which measurements can be used in different calculations.
+
+## A. Define three different eligibility levels
+
+Do not treat every recorded measurement as equally reliable.
+
+### Level 1 — Descriptive eligibility
+
+A measurement can enter exploratory descriptive statistics when:
+
+- The mass is numeric.
+- The mass is finite.
+- The mass is positive.
+- The mass is in the applicable configured plausibility range.
+- The measurement has a recognisable passenger category.
+- The mass has been correctly normalised to kilograms.
+- The measurement has not been explicitly excluded.
+
+This level is intended for exploratory analysis.
+
+It does not automatically mean the record is acceptable for a formal survey.
+
+### Level 2 — Survey eligibility
+
+A measurement can contribute to survey sample sufficiency only when the applicable survey requirements are satisfied.
+
+Check:
+
+- Survey ID.
+- Date.
+- Flight number.
+- Origin and destination.
+- Direction, if required by the survey.
+- Passenger category.
+- Measurement device.
+- Calibration status.
+- Personal belongings inclusion.
+- Hand baggage inclusion.
+- Measurement protocol.
+- Unresolved critical data-quality issues.
+
+A measurement with missing flight information might still be visible in descriptive analysis, but must not silently count towards a survey requirement that requires representative flight coverage.
+
+### Level 3 — All-adult statistical eligibility
+
+For calculations relating to the all-adult passenger population:
+
+Include adult passengers only.
+
+Recognise these mutually exclusive row-level categories:
+
+- Male.
+- Female.
+- Adult (All), where this means an individual adult whose sex was not categorised.
+
+Exclude:
+
+- Child.
+- Infant.
+
+Important: `Adult (All)` must represent an individual observation, not a pre-aggregated total that overlaps with Male and Female observations.
+
+Never double count overlapping categories.
+
+Allow users to explicitly select another population when they need it.
+
+## B. Build a reusable eligibility result
+
+Each record should be evaluated through a common function that returns:
+
+- Descriptive eligibility.
+- Survey eligibility.
+- All-adult eligibility.
+- Baggage-inclusion status.
+- Calibration status.
+- Blocking issues.
+- Warning issues.
+- Eligibility explanation.
+- Whether a reviewer override exists.
+
+Use a clear result type, such as:
+
+`MeasurementEligibilityResult`
+
+Expose reusable functions:
+
+- `evaluateMeasurementEligibility()`
+- `getDescriptiveEligibleMeasurements()`
+- `getSurveyEligibleMeasurements()`
+- `getAllAdultEligibleMeasurements()`
+- `getCategoryEligibleMeasurements()`
+
+All analytical modules must use these selectors.
+
+Do not reimplement measurement filtering independently in different pages.
+
+## C. Critical versus non-critical issues
+
+Introduce an explicit classification.
+
+Blocking issues may include:
+
+- Invalid mass.
+- Unknown passenger category.
+- Incorrect unit conversion.
+- Unresolved measurement device failure.
+- Missing required baggage-inclusion information.
+- Expired calibration where the selected protocol requires verified calibration.
+- Explicit exclusion.
+
+Warnings may include:
+
+- Missing non-essential notes.
+- Statistical outlier requiring review.
+- Incomplete metadata not required for the selected descriptive analysis.
+
+A statistical outlier must not be automatically removed merely because it lies outside a conventional box-plot threshold.
+
+Outliers should be flagged for investigation.
+
+---
+
+# PART 3 — CORRECT ADULT PASSENGER STATISTICS
+
+## Current problem
+
+The Statistical Analysis page currently starts with the `ALL` passenger category filter.
+
+This results in the average potentially including children and infants.
+
+For a comparison with an all-adult regulatory standard, this is incorrect.
+
+## Required changes
+
+### A. Change the default analysis population
+
+Default:
+
+**Adult passengers**
+
+Include:
+- Male.
+- Female.
+- Adult (All), where applicable and non-overlapping.
+
+Exclude:
+- Child.
+- Infant.
+
+Allow the user to switch to:
+
+- Adult passengers.
+- Male adults.
+- Female adults.
+- Children.
+- Infants.
+- All recorded passengers.
+
+Display the population selected prominently above every analytical result.
+
+### B. Update all statistical calculations
+
+Correct:
+
+- Mean.
+- Median.
+- Mode.
+- Minimum.
+- Maximum.
+- Range.
+- Variance.
+- Standard deviation.
+- Standard error.
+- Coefficient of variation.
+- Quartiles.
+- Histogram.
+- Box plot.
+- Confidence intervals.
+
+Every result must use the selected population and its appropriate eligibility rules.
+
+### C. Update the dashboard
+
+The dashboard must not mix adult and child statistics.
+
+Display:
+
+- Total measurements recorded.
+- Descriptively eligible measurements.
+- Survey-eligible measurements.
+- All-adult eligible measurements.
+- Children and infants separately.
+- Excluded measurements.
+
+### D. Create category-specific reporting
+
+Show:
+
+| Population | Sample size | Mean | Standard deviation |
+|---|---:|---:|---:|
+| All adults | Calculated | Calculated | Calculated |
+| Male adults | Calculated | Calculated | Calculated |
+| Female adults | Calculated | Calculated | Calculated |
+| Children | Calculated | Calculated | Calculated |
+| Infants | Calculated | Calculated | Calculated |
+
+Do not populate missing categories with invented results.
+
+Show N/A when there are no observations.
+
+---
+
+# PART 4 — FIX DATA COLLECTION AND CSV IMPORT
+
+## Current problem
+
+The CSV importer currently defaults missing personal-belongings and hand-baggage fields to `true`.
+
+This creates a false impression that the measurements follow the required measurement protocol.
+
+This behaviour must be removed.
+
+## A. Change the data model
+
+In `src/types/domain.ts`, change the relevant inclusion fields so that they can represent:
+
+- Yes.
+- No.
+- Unknown.
+
+Do not use a default value of Yes when the source data does not establish that fact.
+
+Use a nullable boolean or an explicit three-state type.
+
+### B. Update CSV normalisation
+
+In `src/engine/csv.ts`:
+
+Replace the current behaviour of:
+
+`normalizeBool(rawValue, true)`
+
+with a function that explicitly distinguishes:
+
+- TRUE / YES / Y / 1.
+- FALSE / NO / N / 0.
+- Missing or unrecognised values.
+
+Missing or unrecognised values must produce Unknown.
+
+Do not silently convert missing information into an affirmative measurement-protocol statement.
+
+### C. CSV import workflow
+
+Improve the workflow:
+
+1. Upload.
+2. Preview.
+3. Map fields.
+4. Validate mandatory fields.
+5. Validate measurement units.
+6. Validate categories.
+7. Check device registrations.
+8. Check baggage inclusion fields.
+9. Check duplicates.
+10. Show errors and warnings.
+11. Allow correction or exclusion.
+12. Confirm import.
+
+Provide clear row-level error messages.
+
+Do not import rows that contain blocking errors into the accepted analytical dataset.
+
+Keep the original file data available for audit purposes.
+
+### D. Manual entry
+
+For manual measurements:
+
+- Require explicit hand-baggage inclusion status.
+- Require explicit personal-belongings inclusion status.
+- Validate the selected device.
+- Validate the calibration status.
+- Record the operator.
+- Record the measurement location.
+
+Do not automatically assume that the protocol was followed.
+
+### E. Existing local storage
+
+Introduce a data schema version and a migration procedure.
+
+Existing stored data must not be silently deleted.
+
+For historical records where inclusion information was previously defaulted or cannot be verified, mark the information as legacy/unverified rather than treating it as established fact.
+
+Preserve original measurements and correction histories.
+
+---
+
+# PART 5 — IMPROVE DATA QUALITY AND REVIEW WORKFLOW
+
+## A. Create a single quality-evaluation pipeline
+
+The quality engine must evaluate records using consistent rules.
+
+Check:
+
+1. Missing information.
+2. Invalid mass.
+3. Implausible mass.
+4. Duplicate measurement IDs.
+5. Potential duplicate records.
+6. Calibration status.
+7. Device specifications.
+8. Missing measurement protocol information.
+9. Route coverage.
+10. Direction coverage.
+11. Seasonal coverage.
+12. Category coverage.
+
+## B. Introduce explicit review dispositions
+
+Use:
+
+- Open.
+- Under Review.
+- Resolved.
+- Accepted Exception.
+- Excluded.
+
+An accepted exception must require:
+
+- Reviewer.
+- Reason.
+- Date and time.
+- Original issue.
+- Resolution decision.
+
+A reviewer override must not erase the original quality warning.
+
+## C. Data Quality Score
+
+The existing weighted quality score may remain as a general data-management indicator.
+
+However:
+
+A score of 85/100 must never automatically mean that a survey is representative or regulatorily acceptable.
+
+Separate:
+
+- Data Quality Score.
+- Measurement Eligibility.
+- Sample Sufficiency.
+- Representativeness Review.
+- Regulatory Evidence Review.
+
+These are different concepts.
+
+## D. Representativeness review
+
+Replace simplistic coverage-score conclusions with a transparent coverage analysis.
+
+Evaluate:
+
+- Number of routes.
+- Flights per route.
+- Outbound and inbound coverage.
+- Dates and operating periods.
+- Seasonal coverage.
+- Passenger category distribution.
+- Flight frequency.
+- Route share of the total sample.
+- Sampling procedure.
+- Selection bias risks.
+
+Allow the survey manager to document whether each issue was reviewed.
+
+A numerical coverage score must not automatically certify representativeness.
+
+---
+
+# PART 6 — REBUILD SAMPLE SUFFICIENCY CALCULATIONS
+
+## Current problem
+
+Sample sufficiency currently uses a count that may include children and flagged records.
+
+This produces inaccurate completion percentages and remaining-observation requirements.
+
+Correct this using the central eligibility engine.
+
+## A. Calculate separately
+
+Display the following:
+
+1. Required all-adult sample.
+2. Actual survey-eligible all-adult sample.
+3. Male sample requirement.
+4. Actual survey-eligible male sample.
+5. Female sample requirement.
+6. Actual survey-eligible female sample.
+7. Total planned sample.
+8. Total remaining observations.
+
+Each calculation must use the appropriate population.
+
+## B. Separate requirements
+
+Do not collapse different requirements into one misleading number.
+
+Keep these as separate outputs:
+
+- Statistical sample requirement.
+- Regulatory numerical minimum.
+- All-adult sample sufficiency.
+- Male sample sufficiency.
+- Female sample sufficiency.
+- Baggage sample sufficiency.
+- Route coverage.
+- Direction coverage.
+- Seasonal coverage.
+
+If separate male and female targets are required, assess both independently.
+
+Only derive an overall target from the category requirements when the categories are mutually exclusive and collectively represent the defined target population.
+
+Never add an all-adult total to male/female subgroup totals, because these may overlap.
+
+## C. Regulatory methodology configuration
+
+Keep the EASA methodology configurable.
+
+The current profile may contain the relevant reference values, including:
+
+- 40-seat threshold.
+- 2,000-passenger minimum for aircraft with at least 40 seats.
+- 50 × seating capacity for aircraft under 40 seats.
+- 1% relative accuracy for the all-adult average.
+- 2% relative accuracy for separate male/female averages, where applicable.
+
+However:
+
+- Do not apply a rule without checking its scope.
+- Do not present an illustrative assumption as an official regulatory requirement.
+- Do not claim that a numerical sample threshold alone proves compliance.
+- Do not automatically combine different routes or aircraft populations.
+
+Create separate sampling strata when the declared population requires different treatment.
+
+## D. Improve sample-size calculations
+
+Use transparent statistical calculations.
+
+For a preliminary independent-observation approximation:
+
+n = ceil((z × s / E)²)
+
+Where:
+
+- z = confidence critical value.
+- s = pilot-sample standard deviation.
+- E = permitted absolute margin of error.
+
+For relative accuracy:
+
+E = relative accuracy × estimated mean.
+
+Display each input and calculated output.
+
+Validate:
+- Mean is positive.
+- Standard deviation is non-negative.
+- Confidence level is supported.
+- Relative accuracy is sensible.
+- Calculated result is finite.
+
+Do not silently substitute arbitrary values when an input is missing.
+
+Show missing inputs and request correction.
+
+Clearly label the sample-size calculation as a planning approximation and document its assumptions.
+
+## E. Sample progress
+
+Calculate completion using survey-eligible observations only.
+
+Display:
+
+- Target.
+- Eligible observations.
+- Excluded observations.
+- Remaining observations.
+- Completion percentage.
+- Achieved relative margin of error.
+- Category-specific status.
+
+Do not count child measurements towards the adult sample.
+
+Do not count unresolved records towards the accepted sample.
+
+---
+
+# PART 7 — IMPROVE STATISTICAL RELIABILITY
+
+Review `src/engine/statistics.ts`.
+
+## A. Statistical calculations
+
+Check every formula independently.
+
+Implement and test:
+
+- Arithmetic mean.
+- Sample variance.
+- Sample standard deviation.
+- Standard error.
+- Median.
+- Quartiles.
+- Interquartile range.
+- Histogram bins.
+- Confidence interval.
+- Relative margin of error.
+
+Handle:
+- Zero observations.
+- One observation.
+- Small samples.
+- Large samples.
+- Missing values.
+- Invalid values.
+
+Do not return misleading zero averages when the sample is empty.
+
+Use null or N/A for results that cannot be calculated.
+
+## B. Confidence intervals
+
+The application supports:
+
+- 90%.
+- 95%.
+- 98%.
+- 99%.
+
+Ensure that the selected confidence level is passed consistently from the interface into every calculation and report.
+
+Use a properly validated two-sided Student's t critical value for conventional independent-observation intervals.
+
+The numerical implementation must be tested against authoritative statistical reference values, including small degrees of freedom.
+
+Do not rely on an unverified approximation without documenting its accuracy.
+
+## C. Flight clustering
+
+Passengers measured on the same flight may not constitute statistically independent observations.
+
+Do not assume that a large passenger count automatically means a large independent sample.
+
+Implement one of the following:
+
+Preferred:
+- A properly tested flight-cluster-aware confidence-interval method.
+
+Acceptable for the current prototype:
+- A conventional t-based interval clearly labelled as assuming independent observations.
+- A prominent warning whenever several passengers are grouped by flight.
+- A statement that cluster-adjusted inference is not yet available.
+
+Do not claim to have performed a cluster-adjusted calculation unless the calculation is genuinely implemented and tested.
+
+Display the number of unique flights supporting the analysis.
+
+## D. Outlier handling
+
+Outliers should be:
+
+- Detected.
+- Highlighted.
+- Explained.
+- Reviewed.
+
+Do not automatically remove them from statistical calculations simply because they are outside the 1.5 × IQR fences.
+
+Provide a sensitivity view comparing:
+
+- All eligible observations.
+- Eligible observations excluding specifically reviewed outliers.
+
+The reviewer must be able to see the effect on the mean and confidence interval.
+
+## E. Statistical explanation
+
+Provide expandable descriptions for:
+
+- Mean.
+- Standard deviation.
+- Standard error.
+- Confidence interval.
+- Relative margin of error.
+- Sample sufficiency.
+- Outlier.
+- Flight clustering.
+
+Use clear language for aviation operations users.
+
+---
+
+# PART 8 — REBUILD ROUTE COMPARISON LOGIC
+
+## Current problem
+
+The existing comparison function groups all records by route code.
+
+It then uses the first matching survey to determine the sampling plan.
+
+This risks combining different surveys, aircraft configurations and operating periods.
+
+Do not use this method.
+
+## A. Separate survey cohorts
+
+A comparison must explicitly identify:
+
+- Survey ID.
+- Organisation.
+- Route.
+- Aircraft type.
+- Seating configuration.
+- Survey period.
+- Season.
+- Direction.
+- Measurement method.
+- Passenger population.
+- Methodology version.
+
+Never silently combine records from unrelated surveys.
+
+## B. Comparison interface
+
+Allow users to choose:
+
+- One survey.
+- Multiple survey cohorts.
+- One or more routes.
+- Comparable time periods.
+- Passenger population.
+- Direction.
+- Aircraft configuration.
+
+Display a comparison table with:
+
+| Route / Cohort | Survey ID | Aircraft | Period | n | Mean | SD | Confidence interval |
+|---|---|---|---|---:|---:|---:|---|
+
+## C. Comparability warnings
+
+Show warnings when:
+
+- Aircraft types differ.
+- Seating configurations differ materially.
+- Population definitions differ.
+- Survey periods differ.
+- Seasons differ.
+- Measurement methods differ.
+- Direction coverage differs.
+- Sample sizes differ significantly.
+- Calibration procedures differ.
+
+Do not treat such comparisons as evidence of route-specific standard-mass suitability.
+
+## D. Route interpretation
+
+Display:
+
+- Observed difference in mean.
+- Confidence intervals.
+- Sample size.
+- Sample composition.
+- Relevant limitations.
+
+Do not automatically conclude that a route-specific standard mass should be changed.
+
+The software can identify evidence worth investigating, not approve a new operational standard.
+
+---
+
+# PART 9 — SEPARATE PASSENGER AND BAGGAGE ANALYSIS
+
+Checked baggage must remain a separate analytical population.
+
+For passenger measurements, clearly define whether measured mass includes:
+
+- Passenger.
+- Clothing.
+- Personal belongings.
+- Hand baggage.
+
+Checked baggage must not be added to passenger mass unless an explicitly defined analytical calculation requires it.
+
+For baggage surveys:
+
+- Maintain separate baggage records.
+- Calculate baggage-piece sample size independently.
+- Calculate baggage average and variation independently.
+- Compare departure and arrival measurements.
+- Record device and calibration details.
+- Record baggage sampling location.
+
+Do not mix passenger counts and baggage-piece counts.
+
+Display baggage results separately in every report.
+
+---
+
+# PART 10 — FIX REPORT GENERATION
+
+Review `src/engine/pdfReport.ts` and `src/pages/ReportsPage.tsx`.
+
+The current report generator contains a hardcoded 95% confidence-interval label in the executive summary.
+
+This must be corrected.
+
+## A. Dynamic consistency
+
+Every report must use the exact same analytical results as the selected survey and report configuration.
+
+Ensure that the following match the Statistical Analysis page:
+
+- Selected population.
+- Confidence level.
+- Eligible observation count.
+- Mean.
+- Standard deviation.
+- Confidence interval.
+- Sample sufficiency.
+- Route comparisons.
+- Data-quality figures.
+
+Never calculate one result for the interface and a different result for the PDF.
+
+## B. Report metadata
+
+Include:
+
+- Survey ID.
+- Survey reference.
+- Organisation.
+- Reporting period.
+- Generated date.
+- Generated by.
+- Version number.
+- Methodology profile and version.
+- Selected population.
+- Confidence level.
+- Dataset snapshot or version reference.
+
+## C. Required statistical breakdown
+
+The report must clearly identify:
+
+- Total recorded measurements.
+- Descriptively eligible measurements.
+- Survey-eligible measurements.
+- All-adult eligible measurements.
+- Male observations.
+- Female observations.
+- Child observations.
+- Infant observations.
+- Excluded observations.
+- Flagged observations.
+
+## D. Report limitations
+
+Include:
+
+- Sampling assumptions.
+- Statistical assumptions.
+- Flight clustering limitation.
+- Missing measurement information.
+- Calibration issues.
+- Representativeness limitations.
+- Population definition.
+- Unresolved quality issues.
+- Outstanding review requirements.
+
+## E. Regulatory wording
+
+Never use:
+
+- Regulator approved.
+- EASA certified.
+- Officially accepted.
+- Compliant survey.
+
+Unless such status is genuinely established by documented evidence and authorised review.
+
+Use wording such as:
+
+- Numerical sampling threshold reached.
+- Statistical target reached under configured assumptions.
+- Data-quality review completed.
+- Representativeness assessment pending.
+- Competent authority review pending.
+
+Preserve this disclaimer:
+
+"Definite Weight provides survey planning, statistical analysis and evidence-management tools. Final acceptance of revised standard masses and operational implementation remain subject to the operator's approved procedures and the applicable competent authority."
+
+---
+
+# PART 11 — REGULATORY METHODOLOGY MANAGEMENT
+
+Review the current methodology configuration.
+
+The present version identifier `EASA-AMC-2026.1` must not be presented as an official EASA document revision unless it genuinely refers to one.
+
+Separate:
+
+1. Official regulatory source.
+2. Regulatory revision.
+3. Definite Weight configuration version.
+4. Date checked.
+5. Applicable scope.
+6. Configured numerical parameters.
+
+For example:
+
+Regulatory source:
+EASA Air Operations — CAT.POL.MAB.100(e) and applicable AMC/GM.
+
+Internal configuration:
+Definite Weight EASA Methodology Profile v1.0.
+
+Add editable methodology profiles.
+
+Allow future versions without silently recalculating existing historical reports.
+
+Each saved survey must retain the methodology version used at the time of its analysis.
+
+Add a visible methodology notice:
+
+"Configured regulatory references require verification against the applicable current rules and the operator's approved procedures."
+
+Do not invent regulatory citations or URLs.
+
+---
+
+# PART 12 — EFFICIENCY AND CODE ARCHITECTURE
+
+The existing application should remain modular, but duplicated calculation and filtering logic must be removed.
+
+## A. Architecture
+
+Separate:
+
+- Domain types.
+- Data eligibility.
+- Data-quality evaluation.
+- Sampling calculations.
+- Statistical calculations.
+- Reporting.
+- Data selectors.
+- UI components.
+- State management.
+
+Recommended structure:
+
+`src/engine/eligibility.ts`
+
+`src/engine/statistics.ts`
+
+`src/engine/sampling.ts`
+
+`src/engine/dataQuality.ts`
+
+`src/engine/csv.ts`
+
+`src/engine/reporting.ts`
+
+`src/engine/pdfReport.ts`
+
+`src/engine/selectors.ts`
+
+`src/types/domain.ts`
+
+## B. Central selectors
+
+Create reusable selectors for:
+
+- Measurements by survey.
+- Measurements by route.
+- Measurements by flight.
+- Adult passenger measurements.
+- Eligible measurements.
+- Survey-eligible measurements.
+- Baggage measurements.
+- Measurements by season.
+- Measurements by direction.
+
+Use the same selectors across dashboards, analytical pages and reporting.
+
+## C. Performance
+
+Optimise the application without unnecessary complexity.
+
+Implement:
+
+- `useMemo` for expensive calculations.
+- Stable callbacks where useful.
+- Avoid filtering the same large dataset multiple times per render.
+- Avoid repeated sorting.
+- Avoid recalculating unchanged statistics.
+- Avoid duplicated state.
+- Use stable record identifiers.
+- Use appropriate table pagination for larger datasets.
+
+Where practical, create indexes by survey ID and route code.
+
+Do not introduce unnecessary external services or dependencies.
+
+Do not sacrifice correctness for performance.
+
+## D. State management
+
+Keep the current local demonstration mode.
+
+Implement:
+
+- Versioned local-storage state.
+- Safe state migrations.
+- Error handling for corrupt storage.
+- Data export and backup.
+- Demo-data reset.
+- Preservation of corrections and audit history.
+
+Do not silently overwrite user records.
+
+---
+
+# PART 13 — USER INTERFACE IMPROVEMENTS
+
+Preserve the current visual identity.
+
+Do not redesign the entire application.
+
+Retain:
+
+- Navy sidebar.
+- Aviation-blue highlights.
+- Clean white cards.
+- Light background.
+- Current typography.
+- Consistent spacing.
+- Existing navigation.
+
+Improve the interface where necessary.
+
+## A. Statistical Analysis page
+
+At the top, display:
+
+- Active survey.
+- Selected population.
+- Measurement eligibility basis.
+- Confidence level.
+- Number of eligible measurements.
+- Number of excluded measurements.
+
+Make the population selection easy to understand.
+
+## B. Data Quality page
+
+Separate the presentation into:
+
+1. Critical issues.
+2. High-priority issues.
+3. Warnings.
+4. Resolved issues.
+5. Accepted exceptions.
+
+Allow users to open a record and examine its eligibility explanation.
+
+## C. Sampling Planner
+
+Show separate progress for:
+
+- All adults.
+- Male adults.
+- Female adults.
+- Checked baggage.
+
+Explain the difference between:
+- Statistical sample target.
+- Configured numerical minimum.
+- Actual valid sample.
+- Representativeness assessment.
+
+## D. Dashboard
+
+Use the following KPI distinctions:
+
+- Total Records.
+- Survey-Eligible Records.
+- Adult Sample.
+- Sampling Completion.
+- Open Data-Quality Issues.
+- Surveys Requiring Review.
+
+Do not mix unrelated populations to create larger KPI values.
+
+## E. Empty and error states
+
+Handle:
+
+- No active survey.
+- No measurements.
+- No valid measurements.
+- No baggage records.
+- No comparison cohort.
+- No sample plan.
+- Incomplete survey configuration.
+
+Never display misleading zero-valued statistical summaries when the calculation is unavailable.
+
+---
+
+# PART 14 — SYNTHETIC DEMONSTRATION DATA
+
+Improve the existing demo dataset.
+
+Keep it clearly identified as synthetic.
+
+Create scenarios deliberately designed to test the application.
+
+### Scenario A — Valid all-adult sample
+
+Include male and female adult observations with verified devices and explicit baggage inclusion.
+
+### Scenario B — Children and infants
+
+Include children and infants to verify that they are excluded from all-adult statistics.
+
+### Scenario C — Missing baggage-inclusion fields
+
+Include unknown inclusion information.
+
+Verify that these records are not automatically treated as protocol-compliant.
+
+### Scenario D — Calibration issues
+
+Include expired and missing calibration records.
+
+### Scenario E — Data-quality problems
+
+Include:
+- Missing flight numbers.
+- Duplicate records.
+- Invalid masses.
+- Plausible outliers.
+- Incorrect units.
+- Missing route information.
+
+### Scenario F — Multiple routes
+
+Include:
+- MUC–BKK.
+- MUC–PVG.
+- MUC–PEK.
+
+Give each route a separate survey identity or explicitly defined cohort.
+
+Use different survey periods and aircraft configurations in some cases to test the comparability warnings.
+
+Do not imply that these measurements represent actual Lufthansa or Air India data.
+
+### Important test case
+
+The existing Bangkok demonstration dataset contains:
+
+- 96 male observations.
+- 75 female observations.
+- 9 child observations.
+- 180 total observations.
+
+The existing synthetic averages are approximately:
+
+- Male: 83.54 kg.
+- Female: 69.14 kg.
+- Children: 30.64 kg.
+- All categories together: 74.90 kg.
+- Adults only: 77.23 kg.
+
+Verify these figures against the actual seed data after implementing the corrections.
+
+The all-adult calculation must return the adult-only average, not the mixed-population average.
+
+Do not hardcode these values in the application.
+
+---
+
+# PART 15 — AUTOMATED TESTING
+
+The application already contains `src/engine/engine.test.ts`.
+
+Expand the testing framework substantially.
+
+Add a working test script in `package.json`.
+
+For the current Node test approach, use a command compatible with the existing TypeScript setup, such as:
+
+`tsx --test src/engine/engine.test.ts`
+
+Ensure that the application can run:
+
+- Development server.
+- Production build.
+- TypeScript checks.
+- Automated tests.
+
+## Mandatory test cases
+
+### Test 1 — Adult population
+
+Given:
+- Male.
+- Female.
+- Children.
+- Infants.
+
+Verify that adult statistics exclude children and infants.
+
+### Test 2 — Adult (All) category
+
+Verify that an individual Adult (All) observation is included without overlapping or double-counting the Male and Female groups.
+
+### Test 3 — Unknown baggage inclusion
+
+Verify that a measurement with missing inclusion information is not silently marked as included.
+
+### Test 4 — CSV validation
+
+Test:
+
+- Yes.
+- No.
+- True.
+- False.
+- 1.
+- 0.
+- Empty field.
+- Invalid field value.
+
+### Test 5 — Flagged records
+
+Verify that a critical unresolved record cannot count towards survey sample sufficiency.
+
+### Test 6 — Reviewer exception
+
+Verify that an authorised documented exception can change eligibility while preserving the original warning and audit record.
+
+### Test 7 — Sample sufficiency
+
+Verify that:
+- Children do not count towards all-adult sample completion.
+- Male and female requirements are calculated separately.
+- Overlapping groups are not double-counted.
+- Excluded and unresolved records do not count towards the accepted sample.
+
+### Test 8 — Statistical calculations
+
+Verify against known numerical results for:
+- Mean.
+- Median.
+- Variance.
+- Standard deviation.
+- Standard error.
+- Confidence interval.
+- Relative margin of error.
+
+### Test 9 — Confidence-level changes
+
+Test 90%, 95%, 98% and 99% confidence intervals.
+
+Verify that changing the confidence level updates the interface and PDF consistently.
+
+### Test 10 — Route comparisons
+
+Verify that unrelated surveys are not silently pooled.
+
+### Test 11 — Report generation
+
+Verify that the generated PDF contains the same population, sample count, mean and confidence level as the selected analysis.
+
+### Test 12 — Persistence
+
+Verify that:
+- Data survives browser refresh.
+- Migrations preserve records.
+- Corrections remain in audit history.
+- Demo reset works.
+- Export and re-import preserve the data.
+
+### Test 13 — Outliers
+
+Verify that statistical outliers are flagged but not automatically excluded.
+
+### Test 14 — No-data states
+
+Verify that empty samples show N/A rather than misleading zero-valued estimates.
+
+---
+
+# PART 16 — ACCEPTANCE CRITERIA
+
+The work is not complete until all the following conditions are satisfied.
+
+| Area | Acceptance requirement |
+|---|---|
+| Population | Adult statistics exclude children and infants by default |
+| Data integrity | Missing inclusion values remain unknown |
+| Eligibility | All modules use the central eligibility engine |
+| Quality | Flagged records receive consistent treatment |
+| Sampling | Only eligible records count towards sample sufficiency |
+| Statistics | Formula outputs match test cases |
+| Confidence | Confidence levels remain consistent throughout |
+| Clustering | Independence assumptions are clearly disclosed |
+| Routes | Unrelated survey cohorts are not pooled |
+| Reports | PDF matches the selected analysis |
+| Regulation | No unsupported compliance or approval claims |
+| Persistence | Existing records survive migrations |
+| Performance | No unnecessary duplicated calculations |
+| Interface | Existing visual identity is preserved |
+| Testing | All tests, type checks and production build pass |
+
+---
+
+# PART 17 — FINAL EXECUTION INSTRUCTIONS
+
+Work in this order.
+
+### Phase 1 — Critical corrections
+
+- Build the eligibility engine.
+- Correct passenger categories.
+- Correct adult-only analysis.
+- Correct CSV inclusion fields.
+- Correct sample sufficiency.
+- Correct flagged-measurement handling.
+
+### Phase 2 — Analytical reliability
+
+- Correct statistics.
+- Validate confidence intervals.
+- Improve route comparisons.
+- Improve representativeness checks.
+- Separate baggage analysis.
+
+### Phase 3 — Reporting and regulation
+
+- Fix PDF calculations and labels.
+- Align report and dashboard outputs.
+- Version regulatory configurations.
+- Correct regulatory wording.
+
+### Phase 4 — Optimisation
+
+- Refactor selectors.
+- Reduce duplicate calculations.
+- Improve persistence.
+- Improve performance.
+- Preserve the existing UI.
+
+### Phase 5 — Verification
+
+- Expand automated tests.
+- Run TypeScript checks.
+- Run all automated tests.
+- Run the production build.
+- Fix all errors.
+- Check every navigation page and important interaction.
+
+## Final response expected from the development agent
+
+After implementation, provide:
+
+1. Summary of files changed.
+2. Critical defects corrected.
+3. Statistical methods implemented.
+4. New eligibility rules.
+5. Regulatory limitations still requiring verification.
+6. Test results.
+7. Production build result.
+8. Remaining known limitations.
+
+Do not claim that a test passed unless you actually ran it.
+
+If a feature cannot be completed, report the limitation explicitly.
+
+**Final objective: Definite Weight must produce consistent, explainable and reproducible survey results. A passenger-weight average must always have a clearly defined population, valid measurement set, survey scope, statistical method and documented assumptions.**
+
+Begin by inspecting the existing code and then implement the corrections directly. Preserve the current application and do not restart from scratch.

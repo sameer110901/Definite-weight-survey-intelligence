@@ -1,0 +1,436 @@
+import type {
+  AnalysisPopulation,
+  AuditEvent,
+  BaggageMeasurement,
+  CalibrationRecord,
+  CategoryBreakdownRow,
+  ComplianceChecklistItem,
+  DataQualitySummary,
+  Direction,
+  EvidencePackageManifest,
+  Flight,
+  GeneratedReport,
+  MeasurementDevice,
+  MeasurementEligibilityResult,
+  MethodologyConfig,
+  Organisation,
+  PassengerMeasurement,
+  QualityThresholds,
+  RepresentativenessReviewState,
+  RouteComparisonRow,
+  SamplingPlan,
+  SmartStation,
+  StationIngestionLog,
+  StationIntegrationSettings,
+  StationQueuedRecord,
+  StationSamplingEvent,
+  StatisticalAnalysis,
+  Survey,
+} from '../types/domain';
+import { getPopulationLabel } from './eligibility';
+import { buildEvidencePackageManifest } from './evidencePackage';
+import { evaluateSamplingPlan, type SamplingCalculationResult } from './sampling';
+import { buildDatasetSnapshotRef } from './selectors';
+import {
+  analyzeBaggageMeasurements,
+  analyzePassengerMeasurements,
+  compareByDirection,
+  compareSurveyCohorts,
+  computeCategoryBreakdown,
+  evaluateSampleSufficiency,
+  type SampleSufficiencyReport,
+} from './statistics';
+
+export interface ReportPopulationCounts {
+  totalRecorded: number;
+  descriptiveEligible: number;
+  surveyEligible: number;
+  allAdultEligible: number;
+  maleObserved: number;
+  femaleObserved: number;
+  adultUnspecifiedObserved: number;
+  childrenObserved: number;
+  infantsObserved: number;
+  excluded: number;
+  flagged: number;
+}
+
+export interface ReportDataBundle {
+  survey: Survey;
+  reportMeta: GeneratedReport;
+  selectedPopulation: AnalysisPopulation;
+  selectedPopulationLabel: string;
+  eligibilityBasis: 'survey' | 'descriptive';
+  confidenceLevel: 90 | 95 | 98 | 99;
+  methodologySnapshot: MethodologyConfig;
+  datasetSnapshotRef: string;
+  stats: StatisticalAnalysis;
+  bagStats: StatisticalAnalysis;
+  baggageCount: number;
+  categoryBreakdown: CategoryBreakdownRow[];
+  populationCounts: ReportPopulationCounts;
+  samplingCalc: SamplingCalculationResult | null;
+  sufficiency: SampleSufficiencyReport;
+  routeComparison: RouteComparisonRow[];
+  routeComparisonWarnings: string[];
+  dirComparison: Record<Direction, StatisticalAnalysis & { maleSharePct: number; femaleSharePct: number }>;
+  quality: DataQualitySummary;
+  linkedDevices: MeasurementDevice[];
+  limitations: string[];
+  checklist: ComplianceChecklistItem[];
+  includeDemoBanner: boolean;
+  evidencePackage: EvidencePackageManifest;
+}
+
+export interface BuildReportBundleParams {
+  survey: Survey;
+  allSurveys: Survey[];
+  allMeasurements: PassengerMeasurement[];
+  allBaggage: BaggageMeasurement[];
+  samplingPlans: Record<string, SamplingPlan>;
+  eligibilityMap: Map<string, MeasurementEligibilityResult>;
+  eligibilityBySurvey: Record<string, Map<string, MeasurementEligibilityResult>>;
+  quality: DataQualitySummary;
+  methodology: MethodologyConfig;
+  devices: MeasurementDevice[];
+  checklist: ComplianceChecklistItem[];
+  representativenessReviews?: Record<string, RepresentativenessReviewState>;
+  selectedPopulation?: AnalysisPopulation;
+  eligibilityBasis?: 'survey' | 'descriptive';
+  confidenceLevel?: 90 | 95 | 98 | 99;
+  versionNumber?: string;
+  generatedBy?: string;
+  generatedAt?: string;
+  includeDemoBanner?: boolean;
+  // Optional workspace context for automated EASA CAT.POL.MAB.100(e) evidence package
+  organisation?: Organisation;
+  flights?: Flight[];
+  calibrationRecords?: CalibrationRecord[];
+  qualityThresholds?: QualityThresholds;
+  smartStations?: SmartStation[];
+  stationSamplingEvents?: StationSamplingEvent[];
+  stationQueue?: StationQueuedRecord[];
+  stationIngestionLogs?: StationIngestionLog[];
+  stationIntegrationSettings?: StationIntegrationSettings;
+  auditEvents?: AuditEvent[];
+  existingReports?: GeneratedReport[];
+  packageType?: 'Standard Survey Report' | 'CAT.POL.MAB.100(e) Evidence Package';
+}
+
+export function buildSurveyReportBundle(params: BuildReportBundleParams): ReportDataBundle {
+  const {
+    survey,
+    allSurveys,
+    allMeasurements,
+    allBaggage,
+    samplingPlans,
+    eligibilityMap,
+    eligibilityBySurvey,
+    quality,
+    methodology,
+    devices,
+    checklist,
+    representativenessReviews,
+    selectedPopulation = 'all_adults',
+    eligibilityBasis = 'survey',
+    confidenceLevel,
+    versionNumber = '1.0',
+    generatedBy = survey.owner,
+    generatedAt = new Date().toISOString(),
+    includeDemoBanner = true,
+    organisation,
+    flights = [],
+    calibrationRecords = [],
+    qualityThresholds,
+    smartStations = [],
+    stationSamplingEvents = [],
+    stationQueue = [],
+    stationIngestionLogs = [],
+    stationIntegrationSettings,
+    auditEvents = [],
+    existingReports = [],
+    packageType = 'CAT.POL.MAB.100(e) Evidence Package',
+  } = params;
+
+  const plan = samplingPlans[survey.id];
+  const methodologySnapshot = survey.methodologySnapshot || methodology;
+  const effectiveConfidence =
+    confidenceLevel || plan?.confidenceLevel || methodologySnapshot.defaultConfidenceLevel;
+  const selectedPopulationLabel = getPopulationLabel(selectedPopulation);
+
+  const surveyPax = allMeasurements.filter((m) => m.surveyId === survey.id);
+  const surveyBags = allBaggage.filter((b) => b.surveyId === survey.id);
+
+  // Core statistics using exact same selectors/engine as Statistical Analysis page
+  const stats = analyzePassengerMeasurements(surveyPax, effectiveConfidence, 5, {
+    eligibilityMap,
+    population: selectedPopulation,
+    basis: eligibilityBasis,
+  });
+
+  const bagStats = analyzeBaggageMeasurements(surveyBags, effectiveConfidence, 3);
+  const categoryBreakdown = computeCategoryBreakdown(
+    surveyPax,
+    eligibilityMap,
+    effectiveConfidence,
+    eligibilityBasis
+  );
+
+  const dirComparison = compareByDirection(surveyPax, effectiveConfidence, {
+    eligibilityMap,
+    population: selectedPopulation,
+    basis: eligibilityBasis,
+  });
+
+  const samplingCalc = plan ? evaluateSamplingPlan(plan, methodologySnapshot) : null;
+  const sufficiency = evaluateSampleSufficiency(
+    survey,
+    surveyPax,
+    plan,
+    methodologySnapshot,
+    eligibilityMap,
+    quality,
+    representativenessReviews
+  );
+
+  // Cohort-isolated route comparison (only cohorts matching the active survey or selected route without pooling)
+  const routeCohortResult = compareSurveyCohorts(
+    allSurveys,
+    allMeasurements,
+    samplingPlans,
+    methodologySnapshot,
+    {
+      eligibilityBySurvey,
+      population: selectedPopulation,
+      basis: eligibilityBasis,
+      confidenceLevel: effectiveConfidence,
+    }
+  );
+
+  // Compute complete population & eligibility breakdown counts
+  let descriptiveEligible = 0;
+  let surveyEligible = 0;
+  let allAdultEligible = 0;
+  let excluded = 0;
+  let flagged = 0;
+  let maleObserved = 0;
+  let femaleObserved = 0;
+  let adultUnspecifiedObserved = 0;
+  let childrenObserved = 0;
+  let infantsObserved = 0;
+
+  for (const m of surveyPax) {
+    const elig = eligibilityMap.get(m.id);
+    if (elig?.descriptiveEligible) descriptiveEligible++;
+    if (elig?.surveyEligible) surveyEligible++;
+    if (elig?.allAdultEligible) allAdultEligible++;
+    if (m.isExcluded) excluded++;
+    if (m.isFlagged) flagged++;
+
+    const eligibleForCounts =
+      eligibilityBasis === 'survey' ? elig?.surveyEligible : elig?.descriptiveEligible;
+    if (eligibleForCounts) {
+      if (m.passengerCategory === 'Male') maleObserved++;
+      else if (m.passengerCategory === 'Female') femaleObserved++;
+      else if (m.passengerCategory === 'Adult (All)') adultUnspecifiedObserved++;
+      else if (m.passengerCategory === 'Child') childrenObserved++;
+      else if (m.passengerCategory === 'Infant') infantsObserved++;
+    }
+  }
+
+  const datasetSnapshotRef = buildDatasetSnapshotRef(
+    survey.id,
+    surveyPax,
+    surveyBags,
+    stats.n
+  );
+
+  const linkedDevices = devices.filter((d) => survey.deviceIds.includes(d.deviceId));
+
+  // Build transparent, factual limitations covering every required area
+  const limitations: string[] = [];
+
+  if (samplingCalc) {
+    limitations.push(
+      `Sampling assumptions: Sample size calculations assume independent observations (n = ceil((z × s / E)²)) at ${effectiveConfidence}% confidence.`
+    );
+  } else {
+    limitations.push(
+      'Sampling assumptions: No customised sampling plan is configured; default methodology reference parameters were applied.'
+    );
+  }
+
+  limitations.push(
+    `Statistical assumptions: Confidence intervals (${effectiveConfidence}% Student's t) assume independent passenger sampling unless cluster-adjusted inference is performed separately.`
+  );
+
+  if (stats.confidenceInterval.clusterWarning) {
+    limitations.push(
+      `Flight clustering limitation: ${stats.n.toLocaleString()} observations span ${stats.confidenceInterval.flightClusterCount} distinct flights; intra-flight correlation is not automatically adjusted by simple t-intervals.`
+    );
+  } else {
+    limitations.push(
+      `Flight clustering limitation: Observations cover ${stats.confidenceInterval.flightClusterCount} distinct flight(s); cluster correlation should still be assessed in operational review.`
+    );
+  }
+
+  if (quality.missingDataCount > 0 || quality.protocolIssueCount > 0) {
+    limitations.push(
+      `Missing information & protocol status: ${quality.missingDataCount} missing-field flag(s) and ${quality.protocolIssueCount} missing/incomplete baggage-inclusion protocol flag(s) detected. Records with Unknown inclusion are never assumed to be Yes.`
+    );
+  }
+
+  if (quality.calibrationIssueCount > 0) {
+    limitations.push(
+      `Calibration limitations: ${quality.calibrationIssueCount} calibration or device specification flag(s) exist in the dataset and block survey eligibility where verified calibration is required.`
+    );
+  }
+
+  limitations.push(
+    `Population definition: Active analysis reflects "${selectedPopulationLabel}" under ${eligibilityBasis === 'survey' ? 'Survey-Eligible' : 'Descriptive-Eligible'} rules. Checked baggage is analysed strictly separately.`
+  );
+
+  if (!sufficiency.coverageReviewCompleted) {
+    limitations.push(
+      `Representativeness limitations: Only ${sufficiency.representativenessReviewedCount} of ${sufficiency.representativenessTotalCount} representativeness dimensions have been verified by a survey manager.`
+    );
+  }
+
+  const unresolvedCritHigh = quality.issues.filter(
+    (i) =>
+      (i.severity === 'Critical' || i.severity === 'High') &&
+      (i.reviewStatus === 'Open' || i.reviewStatus === 'Under Review')
+  ).length;
+  if (unresolvedCritHigh > 0) {
+    limitations.push(
+      `Unresolved quality issues: ${unresolvedCritHigh} Critical/High data-quality issue(s) remain Open or Under Review and are excluded from survey-eligible sufficiency.`
+    );
+  }
+
+  for (const req of sufficiency.outstandingRequirements) {
+    if (!limitations.some((l) => l.includes(req))) {
+      limitations.push(`Outstanding requirement: ${req}`);
+    }
+  }
+
+  const evidencePackage = buildEvidencePackageManifest({
+    survey,
+    organisation,
+    surveyMeasurements: surveyPax,
+    surveyBaggage: surveyBags,
+    flights,
+    devices,
+    calibrationRecords,
+    qualityThresholds,
+    plan,
+    samplingCalc,
+    sufficiency,
+    stats,
+    bagStats,
+    routeComparison: routeCohortResult.rows,
+    eligibilityMap,
+    quality,
+    checklist,
+    smartStations,
+    stationSamplingEvents,
+    stationQueue,
+    stationIngestionLogs,
+    stationIntegrationSettings,
+    auditEvents,
+    existingReports,
+    methodologySnapshot,
+    selectedPopulation,
+    eligibilityBasis,
+    confidenceLevel: effectiveConfidence,
+    datasetSnapshotRef,
+    versionNumber,
+    generatedAt,
+    generatedBy,
+  });
+
+  if (evidencePackage.telemetry.totalPendingQueue > 0) {
+    limitations.push(
+      `Pending gate telemetry: ${evidencePackage.telemetry.totalPendingQueue} Smart Mat measurement(s) remain queued offline and are excluded until synchronised.`
+    );
+  }
+  if (evidencePackage.telemetry.provenance === 'Simulated Gate Telemetry' || evidencePackage.telemetry.provenance === 'Mixed (Simulated & Hardware)') {
+    limitations.push(
+      `Telemetry provenance: ${evidencePackage.telemetry.provenance}. Simulated station readings represent demonstration/trial telemetry rather than physical airport hardware.`
+    );
+  }
+  if (evidencePackage.calibrationAudit.dynamicMatNoticeRequired) {
+    limitations.push(
+      'Dynamic weighing device notice: One or more dynamic weighing systems are linked; comparative static-scale validation evidence is required before operational acceptance.'
+    );
+  }
+
+  const cs = evidencePackage.checklistSummary;
+  const reportMeta: GeneratedReport = {
+    id:
+      packageType === 'CAT.POL.MAB.100(e) Evidence Package'
+        ? `${evidencePackage.packageId}-${Date.now().toString(36).slice(-4).toUpperCase()}`
+        : `RPT-${survey.referenceId}-${versionNumber.replace(/\./g, '')}-${Date.now().toString(36).toUpperCase()}`,
+    surveyId: survey.id,
+    surveyName: survey.name,
+    surveyReference: survey.referenceId,
+    versionNumber,
+    methodologyVersion: survey.methodologyVersion || methodologySnapshot.version,
+    selectedPopulation,
+    selectedPopulationLabel,
+    confidenceLevel: effectiveConfidence,
+    datasetSnapshotRef,
+    generatedAt,
+    generatedBy,
+    reportingPeriod: `${survey.startDate} to ${survey.endDate}`,
+    sampleSufficiencyLabel: `${sufficiency.completionPct.toFixed(1)}% (${sufficiency.actualValidSample.toLocaleString()} / ${sufficiency.requiredSample.toLocaleString()})`,
+    totalObservations: stats.n,
+    meanKg: stats.mean,
+    dataQualityScore: quality.overallScore,
+    packageType,
+    packageIntegrityDigest: evidencePackage.integrityDigest,
+    evidenceReadinessSummary: `${cs.satisfied}/${cs.total} satisfied · ${cs.actionRequired + cs.partial} gaps · ${cs.discrepancies} discrepancies`,
+    calibrationValidationStatus: evidencePackage.calibrationAudit.overallStatus,
+    mappedExclusionCount: evidencePackage.exclusionMapping.totalEntries,
+    telemetryCaptureCount: evidencePackage.telemetry.totalSyncedMeasurements,
+    telemetryProvenance: evidencePackage.telemetry.provenance,
+  };
+
+  return {
+    survey,
+    reportMeta,
+    selectedPopulation,
+    selectedPopulationLabel,
+    eligibilityBasis,
+    confidenceLevel: effectiveConfidence,
+    methodologySnapshot,
+    datasetSnapshotRef,
+    stats,
+    bagStats,
+    baggageCount: surveyBags.length,
+    categoryBreakdown,
+    populationCounts: {
+      totalRecorded: surveyPax.length,
+      descriptiveEligible,
+      surveyEligible,
+      allAdultEligible,
+      maleObserved,
+      femaleObserved,
+      adultUnspecifiedObserved,
+      childrenObserved,
+      infantsObserved,
+      excluded,
+      flagged,
+    },
+    samplingCalc,
+    sufficiency,
+    routeComparison: routeCohortResult.rows,
+    routeComparisonWarnings: routeCohortResult.warnings,
+    dirComparison,
+    quality,
+    linkedDevices,
+    limitations,
+    checklist,
+    includeDemoBanner,
+    evidencePackage,
+  };
+}

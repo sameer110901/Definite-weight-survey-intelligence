@@ -1,0 +1,1272 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Plus,
+  Save,
+  Trash2,
+} from 'lucide-react';
+import { useAppStore } from '../store/useAppStore';
+import {
+  computeCategorySufficiency,
+  evaluateSamplingPlan,
+  getSamplingStatusLabel,
+} from '../engine/sampling';
+import { evaluateSampleSufficiency } from '../engine/statistics';
+import type {
+  Direction,
+  PassengerCategory,
+  SamplingAllocationRow,
+  SamplingPlan,
+  Season,
+} from '../types/domain';
+import { CollapsiblePanel, InfoTooltip, StatusLabel } from '../components/InfoTooltip';
+
+function fmtInt(val: number | null | undefined): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return 'N/A';
+  return val.toLocaleString();
+}
+
+export const SamplingPlannerPage: React.FC = () => {
+  const {
+    state,
+    activeSurvey,
+    permissions,
+    qualityBySurvey,
+    eligibilityBySurvey,
+    saveSamplingPlan,
+  } = useAppStore();
+  const [savedNotice, setSavedNotice] = useState(false);
+
+  const existingPlan = activeSurvey ? state.samplingPlans[activeSurvey.id] : undefined;
+  const activeMethodology = activeSurvey?.methodologySnapshot || state.settings.methodology;
+
+  const [draft, setDraft] = useState<SamplingPlan>(() => {
+    if (existingPlan) return existingPlan;
+    return {
+      id: `SP-${activeSurvey?.id || 'default'}`,
+      surveyId: activeSurvey?.id || '',
+      seatingCapacity: activeSurvey?.seatingCapacity || 293,
+      expectedPassengerCount: Math.round((activeSurvey?.seatingCapacity || 293) * 0.85),
+      estimatedMeanKg: 82,
+      estimatedStdDevKg: 17,
+      confidenceLevel: activeMethodology.defaultConfidenceLevel,
+      targetRelativeAccuracy: activeMethodology.defaultAllAdultRelAccuracy,
+      genderRelativeAccuracy: activeMethodology.defaultGenderRelAccuracy,
+      includeSeparateGenderTargets: activeSurvey?.categoryConfig.requireGenderCollection ?? true,
+      maleEstimatedMeanKg: 86,
+      maleEstimatedStdDevKg: 16,
+      femaleEstimatedMeanKg: 70,
+      femaleEstimatedStdDevKg: 14.5,
+      surveyPopulation: 'All scheduled adult passengers',
+      primaryCategory: 'Adult (All)',
+      numberOfRoutes: Math.max(1, activeSurvey?.routes.length || 1),
+      expectedFlights: 16,
+      expectedPassengersPerFlight: 145,
+      baggageEstimatedMeanKg: 19.5,
+      baggageEstimatedStdDevKg: 5.0,
+      baggageTargetRelAccuracy: activeMethodology.baggageRelAccuracy,
+      baggageMinimumSample: activeMethodology.baggageMinSample,
+      allocations: [
+        {
+          id: 'al-1',
+          flightGroup: 'Route A',
+          routeCode: activeSurvey?.routes[0]?.routeCode || 'MUC-BKK',
+          direction: 'Both',
+          season: activeSurvey?.operatingSeason || 'Autumn',
+          airportLocation: 'MUC Gate H24',
+          passengerCategory: 'Adult (All)',
+          plannedFlights: 10,
+          targetPassengers: 1000,
+          dateWindow: '2026-10-01 to 2026-11-30',
+        },
+        {
+          id: 'al-2',
+          flightGroup: 'Route B Return',
+          routeCode: activeSurvey?.routes[0]?.routeCode || 'MUC-BKK',
+          direction: 'Inbound',
+          season: activeSurvey?.operatingSeason || 'Autumn',
+          airportLocation: 'Outstation Gate',
+          passengerCategory: 'Adult (All)',
+          plannedFlights: 10,
+          targetPassengers: 1000,
+          dateWindow: '2026-10-01 to 2026-11-30',
+        },
+      ],
+      updatedAt: new Date().toISOString(),
+    };
+  });
+
+  useEffect(() => {
+    if (existingPlan) {
+      setDraft(existingPlan);
+    } else if (activeSurvey) {
+      setDraft((prev) => ({
+        ...prev,
+        id: `SP-${activeSurvey.id}`,
+        surveyId: activeSurvey.id,
+        seatingCapacity: activeSurvey.seatingCapacity,
+        numberOfRoutes: Math.max(1, activeSurvey.routes.length),
+      }));
+    }
+  }, [activeSurvey?.id, existingPlan]);
+
+  const calc = useMemo(
+    () => evaluateSamplingPlan(draft, activeMethodology),
+    [draft, activeMethodology]
+  );
+
+  const surveyMeasurements = useMemo(
+    () =>
+      activeSurvey
+        ? state.passengerMeasurements.filter((m) => m.surveyId === activeSurvey.id)
+        : [],
+    [state.passengerMeasurements, activeSurvey?.id]
+  );
+
+  const eligibilityMap = activeSurvey ? eligibilityBySurvey[activeSurvey.id] : undefined;
+  const activeQuality = activeSurvey ? qualityBySurvey[activeSurvey.id] : undefined;
+
+  const categoryCounts = useMemo(
+    () =>
+      computeCategorySufficiency(
+        surveyMeasurements,
+        calc,
+        draft.includeSeparateGenderTargets,
+        eligibilityMap
+      ),
+    [surveyMeasurements, calc, draft.includeSeparateGenderTargets, eligibilityMap]
+  );
+
+  const sufficiency = useMemo(() => {
+    if (!activeSurvey) return null;
+    return evaluateSampleSufficiency(
+      activeSurvey,
+      surveyMeasurements,
+      draft,
+      activeMethodology,
+      eligibilityMap,
+      activeQuality,
+      state.representativenessReviews[activeSurvey.id]
+    );
+  }, [
+    activeSurvey,
+    surveyMeasurements,
+    draft,
+    activeMethodology,
+    eligibilityMap,
+    activeQuality,
+    state.representativenessReviews,
+  ]);
+
+  const surveyBagsCount = useMemo(
+    () =>
+      activeSurvey
+        ? state.baggageMeasurements.filter(
+            (b) => b.surveyId === activeSurvey.id && !b.isExcluded && b.weightKg > 0
+          ).length
+        : 0,
+    [state.baggageMeasurements, activeSurvey?.id]
+  );
+
+  const actualEligibleAdultCount = categoryCounts.allAdult.actual;
+  const completionPct =
+    calc.finalRequiredSample > 0
+      ? Math.min(100, (actualEligibleAdultCount / calc.finalRequiredSample) * 100)
+      : 0;
+  const remainingObs = Math.max(0, calc.finalRequiredSample - actualEligibleAdultCount);
+  const hasCriticalOrHighIssues = activeQuality ? activeQuality.flaggedRecords > 0 : false;
+  const statusLabel = getSamplingStatusLabel(
+    actualEligibleAdultCount,
+    calc.finalRequiredSample,
+    hasCriticalOrHighIssues,
+    Boolean(existingPlan)
+  );
+
+  const handleSave = () => {
+    if (!calc.valid) return;
+    saveSamplingPlan(draft);
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 3000);
+  };
+
+  const addAllocationRow = () => {
+    const newRow: SamplingAllocationRow = {
+      id: `al-${Date.now()}`,
+      flightGroup: `Flight Group ${draft.allocations.length + 1}`,
+      routeCode: activeSurvey?.routes[0]?.routeCode || 'MUC-BKK',
+      direction: 'Both',
+      season: activeSurvey?.operatingSeason || 'Autumn',
+      airportLocation: 'MUC Terminal 2',
+      passengerCategory: 'Adult (All)',
+      plannedFlights: 5,
+      targetPassengers: 500,
+      dateWindow: `${activeSurvey?.startDate || '2026-10-01'} to ${activeSurvey?.endDate || '2026-12-01'}`,
+    };
+    setDraft((prev) => ({ ...prev, allocations: [...prev.allocations, newRow] }));
+  };
+
+  const updateAllocationRow = (id: string, patch: Partial<SamplingAllocationRow>) => {
+    setDraft((prev) => ({
+      ...prev,
+      allocations: prev.allocations.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+    }));
+  };
+
+  if (!activeSurvey) {
+    return (
+      <div className="rounded-lg border border-dashed border-[#E2E8F0] bg-white p-10 text-center text-sm text-[#64748B]">
+        Select or create a survey project to configure a sampling plan.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-[26px] font-bold tracking-tight text-[#172B3A]">
+            Sampling Planner
+          </h1>
+          <p className="mt-1 text-sm text-[#64748B]">
+            Planning approximation, separate Male/Female targets, survey-eligible progress tracking, and representative flight allocation for{' '}
+            <strong className="text-[#172B3A]">{activeSurvey.name}</strong>.
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <StatusLabel status={statusLabel} />
+          {permissions.canEditSampling && (
+            <button
+              type="button"
+              disabled={!calc.valid}
+              onClick={handleSave}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#2463A6] px-4 py-2 text-xs font-semibold text-white hover:bg-[#10243A] disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              <span>Save Sampling Plan</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {savedNotice && (
+        <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-[#16845B]">
+          <CheckCircle2 className="h-4 w-4" />
+          <span>Sampling plan saved to workspace and recorded in the audit log.</span>
+        </div>
+      )}
+
+      {/* Validation Error Banner (Never silently clamp or substitute invalid inputs) */}
+      {!calc.valid && (
+        <div
+          role="alert"
+          className="rounded-md border border-red-200 bg-red-50 p-4 text-xs text-[#C74646]"
+        >
+          <div className="flex items-center gap-2 font-semibold">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>Invalid or missing sampling input(s) — correct before saving plan:</span>
+          </div>
+          <ul className="mt-1.5 list-disc space-y-0.5 pl-6">
+            {calc.validationErrors.map((err, i) => (
+              <li key={i}>{err}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Output Summary Strip */}
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-6">
+        <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
+          <div className="text-xs text-[#64748B]">Configured Numerical Min</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#172B3A] tabular-nums">
+            {calc.regulatoryMinimum.toLocaleString()}
+          </div>
+          <div className="mt-1 text-[11px] text-[#64748B]">
+            {draft.seatingCapacity >= activeMethodology.largeAircraftSeatThreshold
+              ? `>= ${activeMethodology.largeAircraftSeatThreshold} seats floor`
+              : `${activeMethodology.smallAircraftSeatMultiplier} × seats floor`}
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
+          <div className="text-xs text-[#64748B]">All-Adult Stat. Target</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#172B3A] tabular-nums">
+            {fmtInt(calc.allAdultStatisticalSample)}
+          </div>
+          <div className="mt-1 text-[11px] text-[#64748B]">
+            n = ceil((z·s / E)²) planning approx.
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#2463A6] bg-[#EAF2FA]/50 p-4">
+          <div className="text-xs font-semibold text-[#10243A]">Total Planned Target</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#2463A6] tabular-nums">
+            {calc.finalRequiredSample.toLocaleString()}
+          </div>
+          <div className="mt-1 text-[11px] text-[#172B3A]">
+            Governing adult requirement
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
+          <div className="text-xs text-[#64748B]">Survey-Eligible Adults</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#16845B] tabular-nums">
+            {actualEligibleAdultCount.toLocaleString()}
+          </div>
+          <div className="mt-1 text-[11px] text-[#64748B]">
+            {categoryCounts.excludedOrIneligibleCount} ineligible · {categoryCounts.childCount + categoryCounts.infantCount} child/infant
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
+          <div className="text-xs text-[#64748B]">Remaining Observations</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#172B3A] tabular-nums">
+            {remainingObs.toLocaleString()}
+          </div>
+          <div className="mt-1 text-[11px] text-[#64748B]">
+            {completionPct.toFixed(1)}% adult target met
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
+          <div className="text-xs text-[#64748B]">Achieved Rel. Margin</div>
+          <div className="mt-1.5 font-mono text-xl font-bold text-[#172B3A] tabular-nums">
+            {sufficiency?.achievedRelativeMarginPct !== null &&
+            sufficiency?.achievedRelativeMarginPct !== undefined
+              ? `±${sufficiency.achievedRelativeMarginPct.toFixed(2)}%`
+              : 'N/A'}
+          </div>
+          <div className="mt-1 text-[11px] text-[#64748B]">
+            Target: ±{(draft.targetRelativeAccuracy * 100).toFixed(1)}%
+          </div>
+        </div>
+      </div>
+
+      {/* Separate Progress Trackers (Part 13C) */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+        <h2 className="text-base font-semibold text-[#172B3A]">
+          Independent Category Progress (Survey-Eligible Records Only)
+        </h2>
+        <p className="mt-0.5 text-xs text-[#64748B]">
+          All-Adult counts never overlap with Male + Female targets, and Child/Infant records never count toward Adult completion.
+        </p>
+
+        <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {/* All-Adult */}
+          <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#10243A]">All Adults</span>
+              <StatusLabel status={categoryCounts.allAdult.met ? 'Met' : 'In Progress'} />
+            </div>
+            <div className="mt-2 font-mono text-base font-bold text-[#172B3A] tabular-nums">
+              {categoryCounts.allAdult.actual.toLocaleString()} / {categoryCounts.allAdult.required.toLocaleString()}
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full rounded-full bg-[#2463A6]"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    categoryCounts.allAdult.required > 0
+                      ? (categoryCounts.allAdult.actual / categoryCounts.allAdult.required) * 100
+                      : 0
+                  )}%`,
+                }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-[#64748B]">
+              Remaining: {Math.max(0, categoryCounts.allAdult.required - categoryCounts.allAdult.actual).toLocaleString()}
+            </div>
+          </div>
+
+          {/* Male Adults */}
+          <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#10243A]">Male Adults</span>
+              <StatusLabel
+                status={
+                  !draft.includeSeparateGenderTargets
+                    ? 'Not Required'
+                    : categoryCounts.male?.met
+                    ? 'Met'
+                    : 'In Progress'
+                }
+              />
+            </div>
+            <div className="mt-2 font-mono text-base font-bold text-[#172B3A] tabular-nums">
+              {categoryCounts.male
+                ? `${categoryCounts.male.actual.toLocaleString()} / ${categoryCounts.male.required.toLocaleString()}`
+                : 'N/A'}
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full rounded-full bg-[#2463A6]"
+                style={{
+                  width: `${
+                    categoryCounts.male && categoryCounts.male.required > 0
+                      ? Math.min(100, (categoryCounts.male.actual / categoryCounts.male.required) * 100)
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-[#64748B]">
+              {categoryCounts.male
+                ? `Remaining: ${Math.max(0, categoryCounts.male.required - categoryCounts.male.actual).toLocaleString()}`
+                : 'Enable separate gender targets to track'}
+            </div>
+          </div>
+
+          {/* Female Adults */}
+          <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#10243A]">Female Adults</span>
+              <StatusLabel
+                status={
+                  !draft.includeSeparateGenderTargets
+                    ? 'Not Required'
+                    : categoryCounts.female?.met
+                    ? 'Met'
+                    : 'In Progress'
+                }
+              />
+            </div>
+            <div className="mt-2 font-mono text-base font-bold text-[#172B3A] tabular-nums">
+              {categoryCounts.female
+                ? `${categoryCounts.female.actual.toLocaleString()} / ${categoryCounts.female.required.toLocaleString()}`
+                : 'N/A'}
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full rounded-full bg-[#2463A6]"
+                style={{
+                  width: `${
+                    categoryCounts.female && categoryCounts.female.required > 0
+                      ? Math.min(100, (categoryCounts.female.actual / categoryCounts.female.required) * 100)
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-[#64748B]">
+              {categoryCounts.female
+                ? `Remaining: ${Math.max(0, categoryCounts.female.required - categoryCounts.female.actual).toLocaleString()}`
+                : 'Enable separate gender targets to track'}
+            </div>
+          </div>
+
+          {/* Checked Baggage */}
+          <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#10243A]">Checked Baggage</span>
+              <StatusLabel
+                status={
+                  calc.baggageRequiredSample !== null && surveyBagsCount >= calc.baggageRequiredSample
+                    ? 'Met'
+                    : 'Separate'
+                }
+              />
+            </div>
+            <div className="mt-2 font-mono text-base font-bold text-[#172B3A] tabular-nums">
+              {surveyBagsCount.toLocaleString()} / {fmtInt(calc.baggageRequiredSample)} pcs
+            </div>
+            <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full rounded-full bg-[#16845B]"
+                style={{
+                  width: `${
+                    calc.baggageRequiredSample && calc.baggageRequiredSample > 0
+                      ? Math.min(100, (surveyBagsCount / calc.baggageRequiredSample) * 100)
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <div className="mt-1.5 text-[11px] text-[#64748B]">
+              Child/Infant pax (separate): {categoryCounts.childCount} Child · {categoryCounts.infantCount} Infant
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Main Split: Parameters + Transparent Calculation */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* A. Input Parameters */}
+        <section className="rounded-lg border border-[#E2E8F0] bg-white p-5 lg:col-span-5">
+          <h2 className="text-base font-semibold text-[#172B3A]">
+            A. Sampling Input Parameters
+          </h2>
+          <p className="mt-0.5 text-xs text-[#64748B]">
+            All inputs are validated directly without silent substitution
+          </p>
+
+          <div className="mt-4 grid gap-3.5 sm:grid-cols-2">
+            <div>
+              <label htmlFor="sp-seats" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Aircraft Seating Capacity
+              </label>
+              <input
+                id="sp-seats"
+                type="number"
+                value={Number.isFinite(draft.seatingCapacity) ? draft.seatingCapacity : ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    seatingCapacity: e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-exp-pax" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Expected Passenger Count
+              </label>
+              <input
+                id="sp-exp-pax"
+                type="number"
+                value={
+                  Number.isFinite(draft.expectedPassengerCount) ? draft.expectedPassengerCount : ''
+                }
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    expectedPassengerCount: e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-mean" className="mb-1 flex items-center text-xs font-medium text-[#172B3A]">
+                Estimated Mean Mass (kg)
+                <InfoTooltip
+                  term="Estimated Average Mass"
+                  explanation="Preliminary average adult passenger weight from pilot measurements or historical operational baseline."
+                />
+              </label>
+              <input
+                id="sp-mean"
+                type="number"
+                step="0.5"
+                value={Number.isFinite(draft.estimatedMeanKg) ? draft.estimatedMeanKg : ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    estimatedMeanKg: e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-sd" className="mb-1 flex items-center text-xs font-medium text-[#172B3A]">
+                Estimated Std Deviation (kg)
+                <InfoTooltip
+                  term="Estimated Standard Deviation (s)"
+                  explanation="Expected spread of individual adult passenger weights around the mean."
+                />
+              </label>
+              <input
+                id="sp-sd"
+                type="number"
+                step="0.5"
+                value={Number.isFinite(draft.estimatedStdDevKg) ? draft.estimatedStdDevKg : ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    estimatedStdDevKg: e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-conf" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Desired Confidence Level
+              </label>
+              <select
+                id="sp-conf"
+                value={draft.confidenceLevel}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    confidenceLevel: Number(e.target.value) as 90 | 95 | 98 | 99,
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs"
+              >
+                <option value={90}>90% (z = 1.6449)</option>
+                <option value={95}>95% (z = 1.9600)</option>
+                <option value={98}>98% (z = 2.3263)</option>
+                <option value={99}>99% (z = 2.5758)</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="sp-relacc" className="mb-1 flex items-center text-xs font-medium text-[#172B3A]">
+                Target Relative Accuracy (%)
+                <InfoTooltip
+                  term="Relative Accuracy"
+                  explanation="Target margin relative to the estimated mean (configured baseline: 1% for All-Adult, 2% for separate Male/Female)."
+                />
+              </label>
+              <input
+                id="sp-relacc"
+                type="number"
+                step="0.1"
+                value={
+                  Number.isFinite(draft.targetRelativeAccuracy)
+                    ? Number((draft.targetRelativeAccuracy * 100).toFixed(2))
+                    : ''
+                }
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    targetRelativeAccuracy: e.target.value === '' ? NaN : Number(e.target.value) / 100,
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label htmlFor="sp-pop" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Declared Survey Population
+              </label>
+              <input
+                id="sp-pop"
+                type="text"
+                value={draft.surveyPopulation}
+                onChange={(e) => setDraft({ ...draft, surveyPopulation: e.target.value })}
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-cat" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Primary Passenger Category
+              </label>
+              <select
+                id="sp-cat"
+                value={draft.primaryCategory}
+                onChange={(e) =>
+                  setDraft({ ...draft, primaryCategory: e.target.value as PassengerCategory })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-xs"
+              >
+                <option value="Adult (All)">Adult (All)</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Child">Child</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="sp-routes" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Number of Routes
+              </label>
+              <input
+                id="sp-routes"
+                type="number"
+                value={Number.isFinite(draft.numberOfRoutes) ? draft.numberOfRoutes : ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    numberOfRoutes: e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-flights" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Expected Flights
+              </label>
+              <input
+                id="sp-flights"
+                type="number"
+                value={Number.isFinite(draft.expectedFlights) ? draft.expectedFlights : ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    expectedFlights: e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="sp-paxflight" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Expected Pax / Flight
+              </label>
+              <input
+                id="sp-paxflight"
+                type="number"
+                value={
+                  Number.isFinite(draft.expectedPassengersPerFlight)
+                    ? draft.expectedPassengersPerFlight
+                    : ''
+                }
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    expectedPassengersPerFlight:
+                      e.target.value === '' ? NaN : Number(e.target.value),
+                  })
+                }
+                className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
+              />
+            </div>
+          </div>
+
+          {/* Separate Gender Targets Toggle */}
+          <div className="mt-5 border-t border-[#E2E8F0] pt-4">
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#172B3A]">
+              <input
+                type="checkbox"
+                checked={draft.includeSeparateGenderTargets}
+                onChange={(e) =>
+                  setDraft({ ...draft, includeSeparateGenderTargets: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#2463A6]"
+              />
+              <span>Calculate separate Male &amp; Female averages (2% target default)</span>
+            </label>
+
+            {draft.includeSeparateGenderTargets && (
+              <div className="mt-3 grid gap-2.5 rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#64748B]">Male Mean (kg)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={Number.isFinite(draft.maleEstimatedMeanKg) ? draft.maleEstimatedMeanKg : ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        maleEstimatedMeanKg: e.target.value === '' ? NaN : Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#64748B]">Male SD (kg)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={
+                      Number.isFinite(draft.maleEstimatedStdDevKg) ? draft.maleEstimatedStdDevKg : ''
+                    }
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        maleEstimatedStdDevKg: e.target.value === '' ? NaN : Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#64748B]">Gender Rel Acc (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={
+                      Number.isFinite(draft.genderRelativeAccuracy)
+                        ? Number((draft.genderRelativeAccuracy * 100).toFixed(1))
+                        : ''
+                    }
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        genderRelativeAccuracy:
+                          e.target.value === '' ? NaN : Number(e.target.value) / 100,
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#64748B]">Female Mean (kg)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={
+                      Number.isFinite(draft.femaleEstimatedMeanKg) ? draft.femaleEstimatedMeanKg : ''
+                    }
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        femaleEstimatedMeanKg: e.target.value === '' ? NaN : Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[#64748B]">Female SD (kg)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={
+                      Number.isFinite(draft.femaleEstimatedStdDevKg)
+                        ? draft.femaleEstimatedStdDevKg
+                        : ''
+                    }
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        femaleEstimatedStdDevKg:
+                          e.target.value === '' ? NaN : Number(e.target.value),
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* B & C. Transparent Calculation & Concepts Explanation */}
+        <section className="space-y-5 lg:col-span-7">
+          <div className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+            <h2 className="text-base font-semibold text-[#172B3A]">
+              B. Transparent Formula &amp; Planning Approximation ({activeMethodology.frameworkName})
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Planning approximation assuming independent observations; flight clustering and representativeness require separate operational verification.
+            </p>
+
+            <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#0B1726] p-4 font-mono text-xs text-slate-100">
+              <div className="text-[#EAF2FA]">
+                Statistical formula: n = ceil((z × s / E)²) · where E = r × estimated mean
+              </div>
+              <div className="mt-2 text-slate-300 tabular-nums">
+                E ={' '}
+                {Number.isFinite(draft.targetRelativeAccuracy)
+                  ? `${(draft.targetRelativeAccuracy * 100).toFixed(2)}%`
+                  : 'N/A'}{' '}
+                × {Number.isFinite(draft.estimatedMeanKg) ? `${draft.estimatedMeanKg.toFixed(1)} kg` : 'N/A'} ={' '}
+                {calc.allAdultAbsoluteMarginKg !== null
+                  ? `±${calc.allAdultAbsoluteMarginKg.toFixed(3)} kg`
+                  : 'N/A'}
+              </div>
+              <div className="mt-1 text-slate-300 tabular-nums">
+                n = ceil(({calc.zValue.toFixed(4)} ×{' '}
+                {Number.isFinite(draft.estimatedStdDevKg) ? draft.estimatedStdDevKg.toFixed(1) : 'N/A'} /{' '}
+                {calc.allAdultAbsoluteMarginKg !== null
+                  ? calc.allAdultAbsoluteMarginKg.toFixed(3)
+                  : 'N/A'}
+                )²) ={' '}
+                <span className="font-bold text-white">
+                  {calc.allAdultStatisticalSample !== null
+                    ? `${calc.allAdultStatisticalSample.toLocaleString()} adult passengers`
+                    : 'N/A (fix invalid inputs)'}
+                </span>
+              </div>
+              <div className="mt-2 border-t border-white/10 pt-2 text-slate-300">
+                Configured numerical floor: {calc.regulatoryFormulaText}
+              </div>
+            </div>
+
+            <div className="mt-3 rounded-md border border-blue-200 bg-[#EAF2FA] px-3.5 py-2.5 text-xs text-[#10243A]">
+              <strong>Binding Determinant:</strong> {calc.determiningFactor}
+            </div>
+
+            {/* Distinct Concept Explainer (Part 13C) */}
+            <div className="mt-4 grid gap-2.5 sm:grid-cols-2">
+              <div className="rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs">
+                <div className="font-semibold text-[#10243A]">Statistical Sample Target</div>
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Precision-driven sample count ({fmtInt(calc.allAdultStatisticalSample)}) needed for the desired confidence &amp; relative margin under independent sampling.
+                </p>
+              </div>
+              <div className="rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs">
+                <div className="font-semibold text-[#10243A]">Configured Numerical Minimum</div>
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Configured floor ({calc.regulatoryMinimum.toLocaleString()} for {draft.seatingCapacity} seats) from {activeMethodology.version}; does not prove compliance alone.
+                </p>
+              </div>
+              <div className="rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs">
+                <div className="font-semibold text-[#10243A]">Actual Survey-Eligible Sample</div>
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Verified adult observations ({actualEligibleAdultCount.toLocaleString()}) with valid metadata, device calibration, and confirmed inclusion status.
+                </p>
+              </div>
+              <div className="rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs">
+                <div className="font-semibold text-[#10243A]">Representativeness Assessment</div>
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Separate manager review ({sufficiency?.representativenessReviewedCount ?? 0}/{sufficiency?.representativenessTotalCount ?? 10} verified) of routes, direction, season &amp; selection bias.
+                </p>
+              </div>
+            </div>
+
+            {/* C. Separate Passenger-Category Requirements */}
+            <h3 className="mt-5 text-sm font-semibold text-[#172B3A]">
+              C. Independent Passenger-Category Breakdown
+            </h3>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B]">
+                    <th className="py-2 pr-3">Category Scope</th>
+                    <th className="py-2 pr-3 text-right">Rel. Accuracy</th>
+                    <th className="py-2 pr-3 text-right">Stat. Req</th>
+                    <th className="py-2 pr-3 text-right">Reg. Floor</th>
+                    <th className="py-2 pr-3 text-right">Survey-Eligible</th>
+                    <th className="py-2 text-right">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0] tabular-nums">
+                  <tr>
+                    <td className="py-2.5 pr-3 font-medium text-[#172B3A]">All-Adult Sample</td>
+                    <td className="py-2.5 pr-3 text-right font-mono">
+                      {Number.isFinite(draft.targetRelativeAccuracy)
+                        ? `±${(draft.targetRelativeAccuracy * 100).toFixed(1)}%`
+                        : 'N/A'}
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono">
+                      {fmtInt(calc.allAdultStatisticalSample)}
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono">
+                      {calc.regulatoryMinimum.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 pr-3 text-right font-mono font-semibold">
+                      {categoryCounts.allAdult.actual.toLocaleString()}
+                    </td>
+                    <td className="py-2.5 text-right">
+                      <StatusLabel status={categoryCounts.allAdult.met ? 'Met' : 'In Progress'} />
+                    </td>
+                  </tr>
+
+                  {draft.includeSeparateGenderTargets && (
+                    <>
+                      <tr>
+                        <td className="py-2.5 pr-3 font-medium text-[#172B3A]">Male Adults</td>
+                        <td className="py-2.5 pr-3 text-right font-mono">
+                          {Number.isFinite(draft.genderRelativeAccuracy)
+                            ? `±${(draft.genderRelativeAccuracy * 100).toFixed(1)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right font-mono">
+                          {fmtInt(calc.maleStatisticalSample)}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right font-mono text-[#64748B]">—</td>
+                        <td className="py-2.5 pr-3 text-right font-mono font-semibold">
+                          {categoryCounts.male?.actual.toLocaleString() ?? 0}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <StatusLabel
+                            status={categoryCounts.male?.met ? 'Met' : 'In Progress'}
+                          />
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="py-2.5 pr-3 font-medium text-[#172B3A]">Female Adults</td>
+                        <td className="py-2.5 pr-3 text-right font-mono">
+                          {Number.isFinite(draft.genderRelativeAccuracy)
+                            ? `±${(draft.genderRelativeAccuracy * 100).toFixed(1)}%`
+                            : 'N/A'}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right font-mono">
+                          {fmtInt(calc.femaleStatisticalSample)}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right font-mono text-[#64748B]">—</td>
+                        <td className="py-2.5 pr-3 text-right font-mono font-semibold">
+                          {categoryCounts.female?.actual.toLocaleString() ?? 0}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <StatusLabel
+                            status={categoryCounts.female?.met ? 'Met' : 'In Progress'}
+                          />
+                        </td>
+                      </tr>
+                    </>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Separate Checked Baggage Sampling Control */}
+          <div className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+            <h3 className="text-sm font-semibold text-[#172B3A]">
+              Checked Baggage Sampling Requirement (Separate Population)
+            </h3>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Checked baggage uses an independent sample plan ({surveyBagsCount} valid piece(s) currently collected).
+            </p>
+            <div className="mt-3 grid gap-3 sm:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-[11px] text-[#64748B]">Est. Bag Mean (kg)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={Number.isFinite(draft.baggageEstimatedMeanKg) ? draft.baggageEstimatedMeanKg : ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      baggageEstimatedMeanKg: e.target.value === '' ? NaN : Number(e.target.value),
+                    })
+                  }
+                  className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[#64748B]">Est. Bag SD (kg)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  value={
+                    Number.isFinite(draft.baggageEstimatedStdDevKg)
+                      ? draft.baggageEstimatedStdDevKg
+                      : ''
+                  }
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      baggageEstimatedStdDevKg: e.target.value === '' ? NaN : Number(e.target.value),
+                    })
+                  }
+                  className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-[#64748B]">Bag Rel Acc (%)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={
+                    Number.isFinite(draft.baggageTargetRelAccuracy)
+                      ? Number((draft.baggageTargetRelAccuracy * 100).toFixed(1))
+                      : ''
+                  }
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      baggageTargetRelAccuracy:
+                        e.target.value === '' ? NaN : Number(e.target.value) / 100,
+                    })
+                  }
+                  className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 font-mono text-xs"
+                />
+              </div>
+              <div className="rounded border border-[#E2E8F0] bg-[#F5F7FA] p-2">
+                <div className="text-[11px] text-[#64748B]">Required Baggage Sample</div>
+                <div className="font-mono text-sm font-bold text-[#172B3A] tabular-nums">
+                  {calc.baggageRequiredSample !== null
+                    ? `${calc.baggageRequiredSample.toLocaleString()} pcs`
+                    : 'N/A'}
+                </div>
+                <div className="text-[10px] text-[#64748B]">
+                  Stat: {fmtInt(calc.baggageStatisticalSample)} · Min: {draft.baggageMinimumSample.toLocaleString()}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* D. Sample Allocation Table */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#172B3A]">
+              D. Sample Allocation Across Routes, Flights &amp; Seasons
+            </h2>
+            <p className="text-xs text-[#64748B]">
+              Planned operational allocation ({calc.plannedSampleTotal.toLocaleString()} pax across {calc.plannedFlightsTotal} flights; est. {calc.estimatedFlightsNeeded} flights needed at {draft.expectedPassengersPerFlight || 1} pax/flight).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={addAllocationRow}
+            className="inline-flex items-center gap-1 rounded border border-[#E2E8F0] bg-[#F5F7FA] px-3 py-1.5 text-xs font-medium text-[#2463A6] hover:bg-[#EAF2FA]"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Add Flight Group</span>
+          </button>
+        </div>
+
+        {calc.allocationAlerts.length > 0 && (
+          <div className="mt-3 space-y-1.5 rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+            {calc.allocationAlerts.map((alert, i) => (
+              <div key={i} className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D98B20]" />
+                <span>{alert}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B]">
+                <th className="py-2 pr-3">Flight Group</th>
+                <th className="py-2 pr-3">Route</th>
+                <th className="py-2 pr-3">Direction</th>
+                <th className="py-2 pr-3">Season</th>
+                <th className="py-2 pr-3">Airport / Gate</th>
+                <th className="py-2 pr-3">Category</th>
+                <th className="py-2 pr-3">Date Window</th>
+                <th className="py-2 pr-3 text-right">Planned Flights</th>
+                <th className="py-2 pr-3 text-right">Target Pax</th>
+                <th className="py-2 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E2E8F0]">
+              {draft.allocations.map((row) => (
+                <tr key={row.id}>
+                  <td className="py-2 pr-2">
+                    <input
+                      type="text"
+                      value={row.flightGroup}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { flightGroup: e.target.value })
+                      }
+                      className="w-full rounded border border-[#E2E8F0] px-2 py-1 text-xs"
+                    />
+                  </td>
+                  <td className="py-2 pr-2">
+                    <input
+                      type="text"
+                      value={row.routeCode}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { routeCode: e.target.value.toUpperCase() })
+                      }
+                      className="w-24 rounded border border-[#E2E8F0] px-2 py-1 font-mono text-xs"
+                    />
+                  </td>
+                  <td className="py-2 pr-2">
+                    <select
+                      value={row.direction}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, {
+                          direction: e.target.value as 'Both' | Direction,
+                        })
+                      }
+                      className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs"
+                    >
+                      <option value="Both">Both</option>
+                      <option value="Outbound">Outbound</option>
+                      <option value="Inbound">Inbound</option>
+                    </select>
+                  </td>
+                  <td className="py-2 pr-2">
+                    <select
+                      value={row.season}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { season: e.target.value as Season })
+                      }
+                      className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs"
+                    >
+                      <option value="Winter">Winter</option>
+                      <option value="Spring">Spring</option>
+                      <option value="Summer">Summer</option>
+                      <option value="Autumn">Autumn</option>
+                    </select>
+                  </td>
+                  <td className="py-2 pr-2">
+                    <input
+                      type="text"
+                      value={row.airportLocation}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { airportLocation: e.target.value })
+                      }
+                      className="w-28 rounded border border-[#E2E8F0] px-2 py-1 text-xs"
+                    />
+                  </td>
+                  <td className="py-2 pr-2">
+                    <select
+                      value={row.passengerCategory}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { passengerCategory: e.target.value })
+                      }
+                      className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-xs"
+                    >
+                      <option value="Adult (All)">Adult (All)</option>
+                      <option value="Male">Male</option>
+                      <option value="Female">Female</option>
+                      <option value="Child">Child</option>
+                    </select>
+                  </td>
+                  <td className="py-2 pr-2">
+                    <input
+                      type="text"
+                      value={row.dateWindow}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { dateWindow: e.target.value })
+                      }
+                      className="w-36 rounded border border-[#E2E8F0] px-2 py-1 font-mono text-[11px]"
+                    />
+                  </td>
+                  <td className="py-2 pr-2 text-right">
+                    <input
+                      type="number"
+                      min={1}
+                      value={row.plannedFlights}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { plannedFlights: Number(e.target.value) })
+                      }
+                      className="w-16 rounded border border-[#E2E8F0] px-2 py-1 text-right font-mono text-xs"
+                    />
+                  </td>
+                  <td className="py-2 pr-2 text-right">
+                    <input
+                      type="number"
+                      min={1}
+                      value={row.targetPassengers}
+                      onChange={(e) =>
+                        updateAllocationRow(row.id, { targetPassengers: Number(e.target.value) })
+                      }
+                      className="w-20 rounded border border-[#E2E8F0] px-2 py-1 text-right font-mono text-xs"
+                    />
+                  </td>
+                  <td className="py-2 text-right">
+                    <button
+                      type="button"
+                      disabled={draft.allocations.length <= 1}
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          allocations: prev.allocations.filter((r) => r.id !== row.id),
+                        }))
+                      }
+                      aria-label={`Remove ${row.flightGroup}`}
+                      className="rounded p-1 text-[#64748B] hover:text-[#C74646] disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <CollapsiblePanel
+        title="Statistical Assumptions & Methodology Notes"
+        subtitle="Expand to inspect sample sizing formulas and cluster-sampling caveats"
+        defaultOpen={state.settings.showMethodologyFormulasByDefault}
+      >
+        <ul className="list-disc space-y-1.5 pl-5 text-xs text-[#64748B]">
+          {calc.assumptions.map((a, idx) => (
+            <li key={idx}>{a}</li>
+          ))}
+        </ul>
+      </CollapsiblePanel>
+    </div>
+  );
+};
