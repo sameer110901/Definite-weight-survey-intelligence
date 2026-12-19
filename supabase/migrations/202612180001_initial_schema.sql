@@ -132,8 +132,17 @@ as $$
 declare
   v_existing_rev bigint;
 begin
-  -- Verify caller belongs to organisation with active write-capable role
-  if p_updated_by is null then
+  -- Verify authenticated caller identity matches p_updated_by (unless service_role)
+  if auth.role() is distinct from 'service_role' then
+    if auth.uid() is null then
+      return query select false, 0::bigint, 'Authenticated session required.';
+      return;
+    end if;
+    if p_updated_by is null or p_updated_by is distinct from auth.uid() then
+      return query select false, 0::bigint, 'Caller identity mismatch: p_updated_by must match auth.uid().';
+      return;
+    end if;
+  elsif p_updated_by is null then
     return query select false, 0::bigint, 'Authenticated user ID required.';
     return;
   end if;
@@ -237,6 +246,16 @@ as $$
   );
 $$;
 
+-- Revoke broad execute privileges on SECURITY DEFINER functions
+revoke all on function public.save_workspace_snapshot_optimistic(text, bigint, jsonb, integer, text, uuid) from public, anon;
+grant execute on function public.save_workspace_snapshot_optimistic(text, bigint, jsonb, integer, text, uuid) to authenticated, service_role;
+
+revoke all on function public.is_org_member(text) from public, anon;
+grant execute on function public.is_org_member(text) to authenticated, service_role;
+
+revoke all on function public.has_org_role(text, text[]) from public, anon;
+grant execute on function public.has_org_role(text, text[]) to authenticated, service_role;
+
 -- Organisations policies
 drop policy if exists org_select_member on public.organisations;
 create policy org_select_member on public.organisations
@@ -252,25 +271,14 @@ create policy memberships_admin_manage on public.organisation_memberships
   for all using (public.has_org_role(organisation_id, array['Administrator']))
   with check (public.has_org_role(organisation_id, array['Administrator']));
 
--- Workspace snapshots policies (read by org members; direct updates blocked except via RPC/authorized roles)
+-- Workspace snapshots policies: read by org members; direct INSERT/UPDATE blocked so all writes
+-- must flow through save_workspace_snapshot_optimistic RPC with optimistic locking & identity check.
 drop policy if exists workspace_select_member on public.workspace_snapshots;
 create policy workspace_select_member on public.workspace_snapshots
   for select using (public.is_org_member(organisation_id));
 
 drop policy if exists workspace_insert_writer on public.workspace_snapshots;
-create policy workspace_insert_writer on public.workspace_snapshots
-  for insert with check (
-    public.has_org_role(organisation_id, array['Administrator', 'Survey Manager', 'Data Analyst', 'Data Collector'])
-  );
-
 drop policy if exists workspace_update_writer on public.workspace_snapshots;
-create policy workspace_update_writer on public.workspace_snapshots
-  for update using (
-    public.has_org_role(organisation_id, array['Administrator', 'Survey Manager', 'Data Analyst', 'Data Collector'])
-  )
-  with check (
-    public.has_org_role(organisation_id, array['Administrator', 'Survey Manager', 'Data Analyst', 'Data Collector'])
-  );
 
 -- Audit events policies (append-only for members, readable by members)
 drop policy if exists audit_select_member on public.audit_events;

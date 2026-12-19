@@ -23,7 +23,9 @@ import type {
   InclusionStatus,
   PassengerCategory,
   PassengerMeasurement,
+  SamplingSelectionMethod,
   Season,
+  WeighingUnitType,
 } from '../types/domain';
 import {
   autoMapCsvColumns,
@@ -112,6 +114,14 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
   const [formOperator, setFormOperator] = useState('OP-101');
   const [formLocation, setFormLocation] = useState('MUC Terminal 2 Gate H24');
   const [formNotes, setFormNotes] = useState('');
+  const [formWeighingUnit, setFormWeighingUnit] = useState<WeighingUnitType>('individual');
+  const [formPairedInfantCount, setFormPairedInfantCount] = useState('1');
+  const [formOccupiesOwnSeat, setFormOccupiesOwnSeat] = useState(true);
+  const [formSelectionMethod, setFormSelectionMethod] = useState<SamplingSelectionMethod>('systematic_interval');
+  const [formSelectionProbability, setFormSelectionProbability] = useState('');
+  const [formSamplingStratum, setFormSamplingStratum] = useState('');
+  const [formSamplingEligible, setFormSamplingEligible] = useState(true);
+  const [formSelectionOutcome, setFormSelectionOutcome] = useState<'selected' | 'declined' | 'unavailable' | 'not_selected' | 'unknown'>('selected');
   const [formError, setFormError] = useState('');
 
   // Manual Baggage Entry State
@@ -144,6 +154,14 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
   const [editPersonalBelongings, setEditPersonalBelongings] = useState<InclusionStatus>('Unknown');
   const [editHandBaggage, setEditHandBaggage] = useState<InclusionStatus>('Unknown');
   const [editNotes, setEditNotes] = useState('');
+  const [editWeighingUnit, setEditWeighingUnit] = useState<WeighingUnitType>('individual');
+  const [editPairedInfantCount, setEditPairedInfantCount] = useState('0');
+  const [editOccupiesOwnSeat, setEditOccupiesOwnSeat] = useState(true);
+  const [editSelectionMethod, setEditSelectionMethod] = useState<SamplingSelectionMethod>('unknown');
+  const [editSelectionProbability, setEditSelectionProbability] = useState('');
+  const [editSamplingStratum, setEditSamplingStratum] = useState('');
+  const [editSamplingEligible, setEditSamplingEligible] = useState(true);
+  const [editSelectionOutcome, setEditSelectionOutcome] = useState<'selected' | 'declined' | 'unavailable' | 'not_selected' | 'unknown'>('unknown');
   const [editReason, setEditReason] = useState('');
 
   useEffect(() => {
@@ -226,6 +244,27 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
       return;
     }
 
+    const pairedCount =
+      formWeighingUnit === 'adult_with_infant_pair'
+        ? Math.max(0, Math.round(parseFloat(formPairedInfantCount)))
+        : 0;
+    if (formWeighingUnit === 'adult_with_infant_pair') {
+      if (!Number.isFinite(pairedCount) || pairedCount < 1) {
+        setFormError('Paired adult + accompanying infant entries must specify at least 1 accompanying infant.');
+        return;
+      }
+      if (formCategory === 'Child' || formCategory === 'Infant') {
+        setFormError('Paired adult + infant measurements must use an Adult passenger category (Adult (All), Male, or Female).');
+        return;
+      }
+    }
+    const selProb =
+      formSelectionProbability.trim() === '' ? null : parseFloat(formSelectionProbability);
+    if (selProb !== null && (!Number.isFinite(selProb) || selProb <= 0 || selProb > 1)) {
+      setFormError('Selection probability must be blank (unknown) or a number strictly between 0 and 1.');
+      return;
+    }
+
     const dev = state.devices.find((d) => d.deviceId === formDevice);
     const calStatus: PassengerMeasurement['calibrationStatus'] = !dev
       ? 'Unverified'
@@ -236,7 +275,10 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
       : 'Verified';
 
     const protocolIncomplete = formPersonalBelongings !== 'Yes' || formHandBaggage !== 'Yes';
-    const flagged = calStatus !== 'Verified' || protocolIncomplete;
+    const flagged =
+      calStatus !== 'Verified' ||
+      protocolIncomplete ||
+      formWeighingUnit === 'legacy_unverified_infant';
 
     const newId = `PM-${formOrigin.trim().toUpperCase()}-${String(state.passengerMeasurements.length + 1).padStart(4, '0')}`;
     const record: PassengerMeasurement = {
@@ -269,11 +311,22 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
       isExcluded: false,
       correctionHistory: [],
       createdAt: new Date().toISOString(),
+      weighingUnitType: formWeighingUnit,
+      pairedInfantCount: pairedCount,
+      peopleRepresentedCount: formWeighingUnit === 'adult_with_infant_pair' ? 1 + pairedCount : 1,
+      occupiesOwnSeat: formCategory === 'Infant' && formWeighingUnit !== 'adult_with_infant_pair' ? formOccupiesOwnSeat : formOccupiesOwnSeat,
+      legacyInfantReviewFlag: formWeighingUnit === 'legacy_unverified_infant',
+      selectionMethod: formSelectionMethod,
+      samplingStratum: formSamplingStratum.trim() || undefined,
+      selectionProbability: selProb,
+      samplingEligible: formSamplingEligible,
+      selectionOutcome: formSelectionOutcome,
+      samplingTimestamp: new Date().toISOString(),
     };
 
     addPassengerMeasurement(record);
     showToast(
-      `Recorded ${record.id} (${record.measuredMassKg.toFixed(1)} kg · PB: ${record.personalBelongingsIncluded}, HB: ${record.handBaggageIncluded}).`
+      `Recorded ${record.id} (${record.measuredMassKg.toFixed(1)} kg · ${record.weighingUnitType === 'adult_with_infant_pair' ? `Paired +${pairedCount} infant` : record.weighingUnitType === 'legacy_unverified_infant' ? 'Legacy infant review' : 'Individual'}).`
     );
     setTab('records');
   };
@@ -420,6 +473,25 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
     setEditPersonalBelongings(rec.personalBelongingsIncluded ?? 'Unknown');
     setEditHandBaggage(rec.handBaggageIncluded ?? 'Unknown');
     setEditNotes(rec.notes);
+    setEditWeighingUnit(
+      rec.weighingUnitType ||
+        (rec.legacyInfantReviewFlag
+          ? 'legacy_unverified_infant'
+          : rec.pairedInfantCount && rec.pairedInfantCount > 0
+          ? 'adult_with_infant_pair'
+          : 'individual')
+    );
+    setEditPairedInfantCount(String(rec.pairedInfantCount ?? 0));
+    setEditOccupiesOwnSeat(rec.occupiesOwnSeat ?? true);
+    setEditSelectionMethod(rec.selectionMethod || 'unknown');
+    setEditSelectionProbability(
+      rec.selectionProbability !== null && rec.selectionProbability !== undefined
+        ? String(rec.selectionProbability)
+        : ''
+    );
+    setEditSamplingStratum(rec.samplingStratum || '');
+    setEditSamplingEligible(rec.samplingEligible ?? true);
+    setEditSelectionOutcome(rec.selectionOutcome || 'unknown');
     setEditReason('');
   };
 
@@ -428,6 +500,15 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
     if (!selectedRecord) return;
     const newMass = parseFloat(editMass);
     if (Number.isNaN(newMass) || newMass <= 0) return;
+
+    const pairedCount =
+      editWeighingUnit === 'adult_with_infant_pair'
+        ? Math.max(1, Math.round(parseFloat(editPairedInfantCount) || 1))
+        : 0;
+    const probNum =
+      editSelectionProbability.trim() === '' ? null : parseFloat(editSelectionProbability);
+    const validProb =
+      probNum !== null && Number.isFinite(probNum) && probNum > 0 && probNum <= 1 ? probNum : null;
 
     editPassengerMeasurement(
       selectedRecord.id,
@@ -443,6 +524,16 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
             ? 'manual'
             : selectedRecord.inclusionSource,
         notes: editNotes,
+        weighingUnitType: editWeighingUnit,
+        pairedInfantCount: pairedCount,
+        peopleRepresentedCount: editWeighingUnit === 'adult_with_infant_pair' ? 1 + pairedCount : 1,
+        occupiesOwnSeat: editOccupiesOwnSeat,
+        legacyInfantReviewFlag: editWeighingUnit === 'legacy_unverified_infant',
+        selectionMethod: editSelectionMethod,
+        selectionProbability: validProb,
+        samplingStratum: editSamplingStratum.trim() || undefined,
+        samplingEligible: editSamplingEligible,
+        selectionOutcome: editSelectionOutcome,
       },
       editReason.trim() || 'Verified QA adjustment'
     );
@@ -731,7 +822,19 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
                         <span className="font-mono font-semibold">{m.flightNumber || '—'}</span> ·{' '}
                         {m.routeCode || '—'} ({m.direction})
                       </td>
-                      <td className="px-3 py-2.5 text-[#172B3A]">{m.passengerCategory}</td>
+                      <td className="px-3 py-2.5 text-[#172B3A]">
+                        <div>{m.passengerCategory}</div>
+                        {m.weighingUnitType === 'adult_with_infant_pair' && (
+                          <div className="text-[10px] font-medium text-[#2463A6]">
+                            Pair +{m.pairedInfantCount || 1} infant
+                          </div>
+                        )}
+                        {(m.weighingUnitType === 'legacy_unverified_infant' || m.legacyInfantReviewFlag) && (
+                          <div className="text-[10px] font-medium text-[#C74646]">
+                            Legacy infant review
+                          </div>
+                        )}
+                      </td>
                       <td className="px-3 py-2.5 text-right font-mono font-semibold text-[#172B3A] tabular-nums">
                         {Number.isFinite(m.measuredMassKg) ? m.measuredMassKg.toFixed(1) : '—'}
                         {m.unit !== 'kg' && (
@@ -749,6 +852,11 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
                       </td>
                       <td className="px-3 py-2.5 text-[#64748B]">
                         <span className="font-mono">{m.deviceId || '—'}</span> · {m.calibrationStatus}
+                        {elig?.equipmentCompliance && !elig.equipmentCompliance.compliant && (
+                          <div className="text-[10px] font-semibold text-[#C74646]">
+                            Eq. non-compliant
+                          </div>
+                        )}
                       </td>
                       <td className="px-3 py-2.5">
                         <span
@@ -1027,6 +1135,152 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
                 </span>
               </div>
             )}
+            <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5 sm:col-span-3 lg:col-span-4">
+              <div className="mb-2.5 text-xs font-semibold text-[#10243A]">
+                Weighing-Unit &amp; Sampling Design Metadata
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div>
+                  <label htmlFor="manual-unit-type" className="mb-1 block text-[11px] font-medium text-[#172B3A]">
+                    Weighing Unit Type
+                  </label>
+                  <select
+                    id="manual-unit-type"
+                    value={formWeighingUnit}
+                    onChange={(e) => {
+                      const next = e.target.value as WeighingUnitType;
+                      setFormWeighingUnit(next);
+                      if (next === 'adult_with_infant_pair' && formPairedInfantCount === '0') {
+                        setFormPairedInfantCount('1');
+                      }
+                      if (next === 'legacy_unverified_infant') {
+                        setFormCategory('Infant');
+                      }
+                    }}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="individual">Individual Passenger</option>
+                    <option value="adult_with_infant_pair">Adult + Accompanying Infant (Paired)</option>
+                    <option value="legacy_unverified_infant">Legacy Standalone Infant (Review Required)</option>
+                  </select>
+                </div>
+
+                {formWeighingUnit === 'adult_with_infant_pair' && (
+                  <div>
+                    <label htmlFor="manual-paired-infants" className="mb-1 block text-[11px] font-medium text-[#172B3A]">
+                      Accompanying Infant Count
+                    </label>
+                    <input
+                      id="manual-paired-infants"
+                      type="number"
+                      min={1}
+                      max={4}
+                      value={formPairedInfantCount}
+                      onChange={(e) => setFormPairedInfantCount(e.target.value)}
+                      className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label htmlFor="manual-sel-method" className="mb-1 block text-[11px] font-medium text-[#172B3A]">
+                    Selection Method
+                  </label>
+                  <select
+                    id="manual-sel-method"
+                    value={formSelectionMethod}
+                    onChange={(e) => setFormSelectionMethod(e.target.value as SamplingSelectionMethod)}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="simple_random">Simple Random</option>
+                    <option value="systematic_interval">Systematic Interval</option>
+                    <option value="stratified">Stratified</option>
+                    <option value="all_passengers">All Passengers (Census)</option>
+                    <option value="convenience">Convenience (Non-probability)</option>
+                    <option value="unknown">Unknown</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="manual-sel-prob" className="mb-1 block text-[11px] font-medium text-[#172B3A]">
+                    Selection Probability (0–1)
+                  </label>
+                  <input
+                    id="manual-sel-prob"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="1"
+                    value={formSelectionProbability}
+                    onChange={(e) => setFormSelectionProbability(e.target.value)}
+                    placeholder="Optional (e.g. 0.25)"
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="manual-stratum" className="mb-1 block text-[11px] font-medium text-[#172B3A]">
+                    Sampling Stratum
+                  </label>
+                  <input
+                    id="manual-stratum"
+                    type="text"
+                    value={formSamplingStratum}
+                    onChange={(e) => setFormSamplingStratum(e.target.value)}
+                    placeholder="e.g. Long-haul Autumn Outbound"
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="manual-sel-outcome" className="mb-1 block text-[11px] font-medium text-[#172B3A]">
+                    Sampling Outcome
+                  </label>
+                  <select
+                    id="manual-sel-outcome"
+                    value={formSelectionOutcome}
+                    onChange={(e) =>
+                      setFormSelectionOutcome(
+                        e.target.value as 'selected' | 'declined' | 'unavailable' | 'not_selected' | 'unknown'
+                      )
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="selected">Selected &amp; Measured</option>
+                    <option value="declined">Declined</option>
+                    <option value="unavailable">Unavailable</option>
+                    <option value="not_selected">Not Selected</option>
+                    <option value="unknown">Unknown</option>
+                  </select>
+                </div>
+
+                <label className="flex cursor-pointer items-center gap-2 self-end pb-1.5 text-xs text-[#172B3A]">
+                  <input
+                    type="checkbox"
+                    checked={formOccupiesOwnSeat}
+                    onChange={(e) => setFormOccupiesOwnSeat(e.target.checked)}
+                    className="h-4 w-4 accent-[#2463A6]"
+                  />
+                  <span>Occupies own seat</span>
+                </label>
+
+                <label className="flex cursor-pointer items-center gap-2 self-end pb-1.5 text-xs text-[#172B3A]">
+                  <input
+                    type="checkbox"
+                    checked={formSamplingEligible}
+                    onChange={(e) => setFormSamplingEligible(e.target.checked)}
+                    className="h-4 w-4 accent-[#2463A6]"
+                  />
+                  <span>Sampling-frame eligible</span>
+                </label>
+              </div>
+              {formWeighingUnit === 'legacy_unverified_infant' && (
+                <p className="mt-2 text-[11px] font-medium text-[#C74646]">
+                  Legacy standalone infant entries are flagged for method review and excluded from adult sample sufficiency counts.
+                </p>
+              )}
+            </div>
+
             <div className="sm:col-span-3 lg:col-span-4">
               <label className="mb-1 block text-xs font-medium text-[#172B3A]">Notes</label>
               <input
@@ -1520,6 +1774,31 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
                       </ul>
                     </div>
                   )}
+                  {selectedEligibility.equipmentCompliance && (
+                    <div
+                      className={`rounded border p-2 text-[11px] ${
+                        selectedEligibility.equipmentCompliance.compliant
+                          ? 'border-emerald-200 bg-emerald-50 text-[#16845B]'
+                          : 'border-red-200 bg-red-50 text-[#C74646]'
+                      }`}
+                    >
+                      <div className="font-semibold">
+                        Weighing Equipment Compliance ({selectedEligibility.equipmentCompliance.deviceId} at{' '}
+                        {selectedEligibility.equipmentCompliance.referenceLoadKg.toFixed(1)} kg):{' '}
+                        {selectedEligibility.equipmentCompliance.compliant ? 'Compliant' : 'Non-Compliant — Raw Record Preserved'}
+                      </div>
+                      <div className="mt-0.5 opacity-90">
+                        Allowed tolerance at load: ±{selectedEligibility.equipmentCompliance.allowedToleranceAtRefLoadKg.toFixed(3)} kg · Ref date: {selectedEligibility.equipmentCompliance.referenceDateUsed}
+                      </div>
+                      {selectedEligibility.equipmentCompliance.findings.length > 0 && (
+                        <ul className="mt-1 list-disc pl-4 space-y-0.5">
+                          {selectedEligibility.equipmentCompliance.findings.map((f, idx) => (
+                            <li key={idx}>{f}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1631,6 +1910,129 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
                     <option value="Unknown">Unknown</option>
                   </select>
                 </div>
+              </div>
+
+              <div className="grid gap-3 rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 sm:grid-cols-3">
+                <div>
+                  <label htmlFor="edit-unit-type" className="mb-1 block font-medium text-[#172B3A]">
+                    Weighing Unit Type
+                  </label>
+                  <select
+                    id="edit-unit-type"
+                    disabled={!permissions.canEditMeasurements}
+                    value={editWeighingUnit}
+                    onChange={(e) => setEditWeighingUnit(e.target.value as WeighingUnitType)}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1.5"
+                  >
+                    <option value="individual">Individual</option>
+                    <option value="adult_with_infant_pair">Adult + Infant Pair</option>
+                    <option value="legacy_unverified_infant">Legacy Infant (Review)</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="edit-paired-count" className="mb-1 block font-medium text-[#172B3A]">
+                    Paired Infants
+                  </label>
+                  <input
+                    id="edit-paired-count"
+                    type="number"
+                    min={0}
+                    disabled={!permissions.canEditMeasurements || editWeighingUnit !== 'adult_with_infant_pair'}
+                    value={editPairedInfantCount}
+                    onChange={(e) => setEditPairedInfantCount(e.target.value)}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-sel-method" className="mb-1 block font-medium text-[#172B3A]">
+                    Selection Method
+                  </label>
+                  <select
+                    id="edit-sel-method"
+                    disabled={!permissions.canEditMeasurements}
+                    value={editSelectionMethod}
+                    onChange={(e) => setEditSelectionMethod(e.target.value as SamplingSelectionMethod)}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1.5"
+                  >
+                    <option value="simple_random">Simple Random</option>
+                    <option value="systematic_interval">Systematic Interval</option>
+                    <option value="stratified">Stratified</option>
+                    <option value="all_passengers">All Passengers</option>
+                    <option value="convenience">Convenience</option>
+                    <option value="unknown">Unknown</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="edit-sel-prob" className="mb-1 block font-medium text-[#172B3A]">
+                    Selection Prob. (0–1)
+                  </label>
+                  <input
+                    id="edit-sel-prob"
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    max="1"
+                    disabled={!permissions.canEditMeasurements}
+                    value={editSelectionProbability}
+                    onChange={(e) => setEditSelectionProbability(e.target.value)}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-stratum" className="mb-1 block font-medium text-[#172B3A]">
+                    Sampling Stratum
+                  </label>
+                  <input
+                    id="edit-stratum"
+                    type="text"
+                    disabled={!permissions.canEditMeasurements}
+                    value={editSamplingStratum}
+                    onChange={(e) => setEditSamplingStratum(e.target.value)}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1.5"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-sel-outcome" className="mb-1 block font-medium text-[#172B3A]">
+                    Sampling Outcome
+                  </label>
+                  <select
+                    id="edit-sel-outcome"
+                    disabled={!permissions.canEditMeasurements}
+                    value={editSelectionOutcome}
+                    onChange={(e) =>
+                      setEditSelectionOutcome(
+                        e.target.value as 'selected' | 'declined' | 'unavailable' | 'not_selected' | 'unknown'
+                      )
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1.5"
+                  >
+                    <option value="selected">Selected</option>
+                    <option value="declined">Declined</option>
+                    <option value="unavailable">Unavailable</option>
+                    <option value="not_selected">Not Selected</option>
+                    <option value="unknown">Unknown</option>
+                  </select>
+                </div>
+                <label className="flex items-center gap-2 text-[#172B3A]">
+                  <input
+                    type="checkbox"
+                    disabled={!permissions.canEditMeasurements}
+                    checked={editOccupiesOwnSeat}
+                    onChange={(e) => setEditOccupiesOwnSeat(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#2463A6]"
+                  />
+                  <span>Occupies own seat</span>
+                </label>
+                <label className="flex items-center gap-2 text-[#172B3A]">
+                  <input
+                    type="checkbox"
+                    disabled={!permissions.canEditMeasurements}
+                    checked={editSamplingEligible}
+                    onChange={(e) => setEditSamplingEligible(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[#2463A6]"
+                  />
+                  <span>Sampling-frame eligible</span>
+                </label>
               </div>
 
               <div>

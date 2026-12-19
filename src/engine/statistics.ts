@@ -1,11 +1,15 @@
 import type {
+  AllAdultRatioAssessment,
+  AllAdultRatioConfig,
   AnalysisPopulation,
   BaggageMeasurement,
+  BaggageSufficiencyResult,
   CategoryBreakdownRow,
   ClusterAssessment,
   ConfidenceIntervalResult,
   DataQualitySummary,
   Direction,
+  EasaRelativeAccuracyResult,
   MeasurementEligibilityResult,
   MethodologyConfig,
   PassengerMeasurement,
@@ -25,6 +29,7 @@ import {
 } from './eligibility';
 import {
   computeCategorySufficiency,
+  EASA_REGULATORY_CONSTANTS,
   evaluateSamplingPlan,
   type CategorySufficiencyBreakdown,
 } from './sampling';
@@ -838,6 +843,214 @@ export function compareBySeason(
   }, {} as Record<Season, StatisticalAnalysis>);
 }
 
+/**
+ * EASA GM2 CAT.POL.MAB.100(e) achieved relative accuracy formula:
+ *   er = (1.96 × sampleStandardDeviation × 100) / (sqrt(n) × sampleMean)
+ * Used strictly for EASA regulatory sample-sufficiency evaluation, distinct from
+ * Student's t descriptive confidence intervals.
+ */
+export function computeEasaGm2RelativeAccuracy(
+  values: number[],
+  targetRelativeAccuracyPct: number = EASA_REGULATORY_CONSTANTS.allAdultRelativeAccuracy * 100
+): EasaRelativeAccuracyResult {
+  const clean = values.filter((v) => Number.isFinite(v) && v > 0);
+  const n = clean.length;
+  const clusterLimitationNote =
+    'Unadjusted flight-cluster limitation: GM2 er treats passenger observations as independent (SE = s / √n); intra-flight clustering is not mathematically adjusted.';
+
+  if (n < 2) {
+    return {
+      formula: 'er = (1.96 × s × 100) / (√n × mean)',
+      zCritical: 1.96,
+      n,
+      mean: n === 1 ? clean[0] : null,
+      stdDev: null,
+      achievedRelativeAccuracyPct: null,
+      targetRelativeAccuracyPct,
+      thresholdMet: false,
+      basisLabel: 'EASA GM2 CAT.POL.MAB.100(e) Normal Approximation (z = 1.96)',
+      clusterLimitationNote,
+    };
+  }
+
+  const mean = clean.reduce((sum, v) => sum + v, 0) / n;
+  const variance = clean.reduce((sum, v) => sum + (v - mean) * (v - mean), 0) / (n - 1);
+  const stdDev = Math.sqrt(variance);
+  const achievedRelativeAccuracyPct =
+    mean > 0 ? (1.96 * stdDev * 100) / (Math.sqrt(n) * mean) : null;
+
+  return {
+    formula: 'er = (1.96 × s × 100) / (√n × mean)',
+    zCritical: 1.96,
+    n,
+    mean,
+    stdDev,
+    achievedRelativeAccuracyPct,
+    targetRelativeAccuracyPct,
+    thresholdMet:
+      achievedRelativeAccuracyPct !== null &&
+      achievedRelativeAccuracyPct <= targetRelativeAccuracyPct + 1e-9,
+    basisLabel: 'EASA GM2 CAT.POL.MAB.100(e) Normal Approximation (z = 1.96)',
+    clusterLimitationNote,
+  };
+}
+
+/**
+ * Evaluates EASA AMC2 / GM3 CAT.POL.MAB.100(e) all-adult male/female ratio assumptions:
+ * - normal_80_20: Standard all-adult ratio for normal operations (80/20). 84% rule does NOT apply.
+ * - holiday_50_50: Standard all-adult ratio for holiday charters (50/50). 84% rule does NOT apply.
+ * - alternative_custom: Operator-proposed alternative ratio requiring representative data
+ *   covering at least 100 flights and meeting the 84% conservative threshold (GM3).
+ */
+export function evaluateAllAdultRatioAssessment(
+  config: AllAdultRatioConfig | undefined,
+  observedFlights: number,
+  observedAdultMaleCount: number,
+  observedAdultFemaleCount: number
+): AllAdultRatioAssessment {
+  const mode = config?.mode || 'normal_80_20';
+  const repFlights = Math.max(0, Math.round(config?.representativeFlightCount ?? observedFlights));
+  const minRequiredFlights = 100;
+  const totalSexedAdults = observedAdultMaleCount + observedAdultFemaleCount;
+  const observedMaleSharePct =
+    totalSexedAdults > 0 ? (observedAdultMaleCount / totalSexedAdults) * 100 : null;
+  const assumptions: string[] = [];
+  const warnings: string[] = [];
+
+  if (mode === 'normal_80_20') {
+    assumptions.push(
+      'AMC2 CAT.POL.MAB.100(e) default all-adult ratio for normal scheduled/non-holiday operations: 80% male / 20% female.'
+    );
+    assumptions.push(
+      'The 84% conservative-ratio rule applies only to alternative operator ratios under GM3 and is NOT applied to standard 80/20 operations.'
+    );
+    if (observedMaleSharePct !== null && Math.abs(observedMaleSharePct - 80) > 10) {
+      warnings.push(
+        `Observed sexed-adult male share (${observedMaleSharePct.toFixed(1)}%) differs by more than 10 percentage points from the assumed 80/20 normal-operations ratio.`
+      );
+    }
+    return {
+      mode,
+      modeLabel: 'Normal Operations (80/20 Male/Female)',
+      regulatoryRef: 'AMC2 CAT.POL.MAB.100(e)',
+      appliedMaleSharePct: 80,
+      appliedFemaleSharePct: 20,
+      ratioLabel: '80% M / 20% F',
+      rule84Applied: false,
+      rule84Required: false,
+      representativeFlightCount: repFlights,
+      minRequiredFlightsForAlternative: minRequiredFlights,
+      flightCountRequirementMet: null,
+      observed84thPercentileMalePct: null,
+      conservative84RequirementMet: null,
+      eligibleForAllAdultUse: true,
+      statusLabel: 'Standard 80/20 Ratio Applicable (84% rule not applied)',
+      assumptions,
+      warnings,
+    };
+  }
+
+  if (mode === 'holiday_50_50') {
+    assumptions.push(
+      'AMC2 CAT.POL.MAB.100(e) default all-adult ratio for holiday charters: 50% male / 50% female.'
+    );
+    assumptions.push(
+      'The 84% conservative-ratio rule applies only to alternative operator ratios under GM3 and is NOT applied to standard 50/50 holiday charters.'
+    );
+    if (observedMaleSharePct !== null && Math.abs(observedMaleSharePct - 50) > 10) {
+      warnings.push(
+        `Observed sexed-adult male share (${observedMaleSharePct.toFixed(1)}%) differs by more than 10 percentage points from the assumed 50/50 holiday-charter ratio.`
+      );
+    }
+    return {
+      mode,
+      modeLabel: 'Holiday Charters (50/50 Male/Female)',
+      regulatoryRef: 'AMC2 CAT.POL.MAB.100(e)',
+      appliedMaleSharePct: 50,
+      appliedFemaleSharePct: 50,
+      ratioLabel: '50% M / 50% F',
+      rule84Applied: false,
+      rule84Required: false,
+      representativeFlightCount: repFlights,
+      minRequiredFlightsForAlternative: minRequiredFlights,
+      flightCountRequirementMet: null,
+      observed84thPercentileMalePct: null,
+      conservative84RequirementMet: null,
+      eligibleForAllAdultUse: true,
+      statusLabel: 'Standard 50/50 Holiday Charter Ratio Applicable (84% rule not applied)',
+      assumptions,
+      warnings,
+    };
+  }
+
+  // Alternative ratio — GM3 CAT.POL.MAB.100(e)
+  const rawMale = Number.isFinite(config?.customMaleSharePct)
+    ? Math.max(0, Math.min(100, config!.customMaleSharePct!))
+    : 80;
+  const rawFemale = Number.isFinite(config?.customFemaleSharePct)
+    ? Math.max(0, Math.min(100, config!.customFemaleSharePct!))
+    : 100 - rawMale;
+  const shareSum = rawMale + rawFemale;
+  const appliedMale = shareSum > 0 ? (rawMale / shareSum) * 100 : 80;
+  const appliedFemale = 100 - appliedMale;
+
+  const flightCountMet = repFlights >= minRequiredFlights;
+  const p84 =
+    typeof config?.observed84thPercentileMalePct === 'number' &&
+    Number.isFinite(config.observed84thPercentileMalePct)
+      ? config.observed84thPercentileMalePct
+      : null;
+  const conservative84Met = p84 !== null ? appliedMale >= p84 - 1e-9 : null;
+  const eligible = flightCountMet && conservative84Met === true;
+
+  assumptions.push(
+    'GM3 CAT.POL.MAB.100(e): An alternative all-adult male/female ratio must be supported by representative flight data covering at least 100 flights.'
+  );
+  assumptions.push(
+    'The alternative ratio must be conservative relative to the 84th percentile (84% requirement) of the representative flight male-share distribution.'
+  );
+
+  if (!flightCountMet) {
+    warnings.push(
+      `Alternative ratio lacks required representative flight volume (${repFlights} / ${minRequiredFlights} flights minimum).`
+    );
+  }
+  if (p84 === null) {
+    warnings.push(
+      '84th-percentile male share from representative flights is not recorded; cannot confirm the GM3 84% conservative-ratio requirement.'
+    );
+  } else if (conservative84Met === false) {
+    warnings.push(
+      `Proposed alternative male share (${appliedMale.toFixed(1)}%) is below the 84th-percentile benchmark (${p84.toFixed(1)}%) — not conservative under GM3.`
+    );
+  }
+  if (!config?.evidenceSourceRef?.trim()) {
+    warnings.push('No documentary evidence reference is attached for the alternative ratio.');
+  }
+
+  return {
+    mode,
+    modeLabel: 'Alternative Operator Ratio (GM3 Assessment)',
+    regulatoryRef: 'GM3 CAT.POL.MAB.100(e)',
+    appliedMaleSharePct: appliedMale,
+    appliedFemaleSharePct: appliedFemale,
+    ratioLabel: `${appliedMale.toFixed(1)}% M / ${appliedFemale.toFixed(1)}% F`,
+    rule84Applied: true,
+    rule84Required: true,
+    representativeFlightCount: repFlights,
+    minRequiredFlightsForAlternative: minRequiredFlights,
+    flightCountRequirementMet: flightCountMet,
+    observed84thPercentileMalePct: p84,
+    conservative84RequirementMet: conservative84Met,
+    eligibleForAllAdultUse: eligible,
+    statusLabel: eligible
+      ? 'Alternative Ratio Meets GM3 Criteria (≥100 flights & ≥84% conservative)'
+      : 'Alternative Ratio Incomplete / Non-Conservative — Authority Review Required',
+    assumptions,
+    warnings,
+  };
+}
+
 export interface SampleSufficiencyReport {
   requiredSample: number;
   regulatoryMinimum: number;
@@ -846,10 +1059,14 @@ export interface SampleSufficiencyReport {
   completionPct: number;
   remainingObservations: number;
   achievedRelativeMarginPct: number | null;
+  easaRelativeAccuracy: EasaRelativeAccuracyResult;
   targetRelativeAccuracyPct: number;
   statisticalTargetReached: boolean;
   regulatoryMinimumReached: boolean;
   categorySufficiency: CategorySufficiencyBreakdown;
+  baggageSufficiency: BaggageSufficiencyResult | null;
+  allAdultRatioAssessment: AllAdultRatioAssessment;
+  unadjustedClusterLimitation: string;
   representativenessReviewedCount: number;
   representativenessTotalCount: number;
   coverageReviewCompleted: boolean;
@@ -864,7 +1081,8 @@ export function evaluateSampleSufficiency(
   methodology: MethodologyConfig,
   eligibilityMap?: Map<string, MeasurementEligibilityResult>,
   qualitySummary?: DataQualitySummary,
-  representativenessReviews?: Record<string, RepresentativenessReviewState>
+  representativenessReviews?: Record<string, RepresentativenessReviewState>,
+  baggageMeasurements?: BaggageMeasurement[]
 ): SampleSufficiencyReport {
   const effectiveMethodology = survey.methodologySnapshot || methodology;
   const effectivePlan: SamplingPlan = plan || {
@@ -923,17 +1141,98 @@ export function evaluateSampleSufficiency(
       ? Math.min(100, (actualValidSample / calc.finalRequiredSample) * 100)
       : 0;
   const remainingObservations = Math.max(0, calc.finalRequiredSample - actualValidSample);
-  const targetRelAccPct = effectivePlan.targetRelativeAccuracy * 100;
+  const targetRelAccPct =
+    calc.calculationMode === 'easa_regulatory'
+      ? EASA_REGULATORY_CONSTANTS.allAdultRelativeAccuracy * 100
+      : effectivePlan.targetRelativeAccuracy * 100;
+  // Descriptive Student's t relative margin (kept strictly separate from EASA GM2 er)
   const achievedRelPct = adultStats.confidenceInterval.relativeMarginOfErrorPct;
 
+  // Compute EASA GM2 relative accuracy: er = (1.96 * s * 100) / (sqrt(n) * mean)
+  const eligibleAdultValues = surveyMeasurements
+    .filter((m) => {
+      if (!isAdultPassengerCategory(m.passengerCategory)) return false;
+      if (eligibilityMap) return Boolean(eligibilityMap.get(m.id)?.surveyEligible);
+      return !m.isExcluded && Number.isFinite(m.measuredMassKg) && m.measuredMassKg > 0;
+    })
+    .map((m) => m.measuredMassKg);
+
+  const easaRelativeAccuracy = computeEasaGm2RelativeAccuracy(
+    eligibleAdultValues,
+    targetRelAccPct
+  );
+
+  // Use EASA GM2 er for regulatory sufficiency; use Student's t margin only in non-regulatory modes
   const statisticalTargetReached =
-    calc.allAdultStatisticalSample !== null &&
-    actualValidSample >= calc.allAdultStatisticalSample &&
-    actualValidSample > 1 &&
-    achievedRelPct !== null &&
-    achievedRelPct <= targetRelAccPct;
+    calc.calculationMode === 'easa_regulatory'
+      ? calc.valid &&
+        calc.allAdultStatisticalSample !== null &&
+        actualValidSample >= calc.allAdultStatisticalSample &&
+        easaRelativeAccuracy.thresholdMet
+      : calc.allAdultStatisticalSample !== null &&
+        actualValidSample >= calc.allAdultStatisticalSample &&
+        actualValidSample > 1 &&
+        achievedRelPct !== null &&
+        achievedRelPct <= targetRelAccPct;
 
   const regulatoryMinimumReached = actualValidSample >= calc.regulatoryMinimum;
+
+  // EASA AMC2 / GM3 All-Adult Male/Female Ratio Assessment
+  const distinctAdultFlights = new Set(
+    surveyMeasurements
+      .filter((m) => isAdultPassengerCategory(m.passengerCategory) && m.flightNumber?.trim())
+      .map((m) => m.flightNumber.trim())
+  ).size;
+  const allAdultRatioAssessment = evaluateAllAdultRatioAssessment(
+    effectivePlan.allAdultRatioConfig,
+    distinctAdultFlights,
+    catSuff.male?.actual ??
+      surveyMeasurements.filter((m) => m.passengerCategory === 'Male' && (!eligibilityMap || eligibilityMap.get(m.id)?.surveyEligible)).length,
+    catSuff.female?.actual ??
+      surveyMeasurements.filter((m) => m.passengerCategory === 'Female' && (!eligibilityMap || eligibilityMap.get(m.id)?.surveyEligible)).length
+  );
+
+  // Checked-baggage sufficiency assessment (mandatory >=2,000 pieces & <=1% GM2 er in EASA mode)
+  let baggageSufficiency: BaggageSufficiencyResult | null = null;
+  if (baggageMeasurements !== undefined) {
+    const validBags = baggageMeasurements.filter(
+      (b) => b.surveyId === survey.id && !b.isExcluded && Number.isFinite(b.weightKg) && b.weightKg > 0
+    );
+    const bagMinPieces =
+      calc.calculationMode === 'easa_regulatory'
+        ? EASA_REGULATORY_CONSTANTS.baggageMinSample
+        : effectivePlan.baggageMinimumSample;
+    const bagTargetPct =
+      calc.calculationMode === 'easa_regulatory'
+        ? EASA_REGULATORY_CONSTANTS.baggageRelativeAccuracy * 100
+        : effectivePlan.baggageTargetRelAccuracy * 100;
+    const bagEr = computeEasaGm2RelativeAccuracy(
+      validBags.map((b) => b.weightKg),
+      bagTargetPct
+    );
+    const bagReq = Math.max(bagMinPieces, calc.baggageStatisticalSample ?? bagMinPieces);
+    const bagMinMet = validBags.length >= bagMinPieces;
+    const bagAccMet = bagEr.thresholdMet;
+    baggageSufficiency = {
+      actualPieces: validBags.length,
+      minimumRequiredPieces: bagMinPieces,
+      statisticalSamplePieces: calc.baggageStatisticalSample,
+      finalRequiredPieces: bagReq,
+      achievedRelativeAccuracyPct: bagEr.achievedRelativeAccuracyPct,
+      targetRelativeAccuracyPct: bagTargetPct,
+      minimumMet: bagMinMet,
+      accuracyTargetMet: bagAccMet,
+      overallMet: bagMinMet && bagAccMet,
+      outstandingNote:
+        bagMinMet && bagAccMet
+          ? `Checked baggage meets ${bagMinPieces.toLocaleString()} piece floor and ±${bagTargetPct.toFixed(2)}% EASA GM2 accuracy.`
+          : `Checked baggage requires ${Math.max(0, bagReq - validBags.length).toLocaleString()} more piece(s) and/or tighter GM2 relative accuracy (${bagEr.achievedRelativeAccuracyPct !== null ? `${bagEr.achievedRelativeAccuracyPct.toFixed(2)}%` : 'N/A'} vs ≤${bagTargetPct.toFixed(2)}%).`,
+    };
+  }
+
+  const unadjustedClusterLimitation =
+    adultStats.confidenceInterval.clusterAssessment?.limitations.join(' ') ||
+    'Unadjusted flight-cluster limitation: confidence intervals and EASA GM2 er assume independent passenger observations; intra-flight correlation is not adjusted.';
 
   const repItems = qualitySummary?.representativenessItems || [];
   const representativenessTotalCount = repItems.length;
@@ -954,17 +1253,30 @@ export function evaluateSampleSufficiency(
     !hasHighRiskUnreviewed;
 
   const outstandingRequirements: string[] = [];
+  if (!calc.valid) {
+    for (const ve of calc.validationErrors) {
+      outstandingRequirements.push(`Mandatory parameter violation: ${ve}`);
+    }
+  }
   if (!regulatoryMinimumReached) {
     outstandingRequirements.push(
       `Collect ${(calc.regulatoryMinimum - actualValidSample).toLocaleString()} additional survey-eligible adult measurements to reach the ${calc.regulatoryMinimum.toLocaleString()} configured minimum.`
     );
   }
   if (!statisticalTargetReached) {
-    outstandingRequirements.push(
-      actualValidSample < 2 || achievedRelPct === null
-        ? 'Insufficient survey-eligible adult observations to evaluate statistical margin of error.'
-        : `Achieved relative margin of error (±${achievedRelPct.toFixed(2)}%) exceeds the ±${targetRelAccPct.toFixed(2)}% target or statistical sample count (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
-    );
+    if (calc.calculationMode === 'easa_regulatory') {
+      outstandingRequirements.push(
+        actualValidSample < 2 || easaRelativeAccuracy.achievedRelativeAccuracyPct === null
+          ? 'Insufficient survey-eligible adult observations to evaluate EASA GM2 relative accuracy (er).'
+          : `EASA GM2 achieved relative accuracy (er = ${easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%) exceeds the ≤${targetRelAccPct.toFixed(2)}% threshold or required statistical sample (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
+      );
+    } else {
+      outstandingRequirements.push(
+        actualValidSample < 2 || achievedRelPct === null
+          ? 'Insufficient survey-eligible adult observations to evaluate statistical margin of error.'
+          : `Achieved relative margin of error (±${achievedRelPct.toFixed(2)}%) exceeds the ±${targetRelAccPct.toFixed(2)}% target or statistical sample count (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
+      );
+    }
   }
   if (catSuff.male && !catSuff.male.met) {
     outstandingRequirements.push(
@@ -974,6 +1286,18 @@ export function evaluateSampleSufficiency(
   if (catSuff.female && !catSuff.female.met) {
     outstandingRequirements.push(
       `Female adult sub-sample requires ${(catSuff.female.required - catSuff.female.actual).toLocaleString()} more survey-eligible observations (${catSuff.female.actual}/${catSuff.female.required}).`
+    );
+  }
+  if (
+    baggageSufficiency &&
+    !baggageSufficiency.overallMet &&
+    survey.surveyType !== 'Passenger Weight Survey'
+  ) {
+    outstandingRequirements.push(baggageSufficiency.outstandingNote);
+  }
+  if (allAdultRatioAssessment.mode === 'alternative_custom' && !allAdultRatioAssessment.eligibleForAllAdultUse) {
+    outstandingRequirements.push(
+      `Alternative all-adult ratio does not yet meet GM3 criteria (${allAdultRatioAssessment.representativeFlightCount}/100 flights, 84% requirement).`
     );
   }
 
@@ -997,9 +1321,6 @@ export function evaluateSampleSufficiency(
     'Competent authority / operator Flight Operations Engineering review remains pending (never automated).'
   );
 
-  // Sanity guard for unused import warning
-  void isAdultPassengerCategory;
-
   return {
     requiredSample: calc.finalRequiredSample,
     regulatoryMinimum: calc.regulatoryMinimum,
@@ -1008,10 +1329,14 @@ export function evaluateSampleSufficiency(
     completionPct,
     remainingObservations,
     achievedRelativeMarginPct: achievedRelPct,
+    easaRelativeAccuracy,
     targetRelativeAccuracyPct: targetRelAccPct,
     statisticalTargetReached,
     regulatoryMinimumReached,
     categorySufficiency: catSuff,
+    baggageSufficiency,
+    allAdultRatioAssessment,
+    unadjustedClusterLimitation,
     representativenessReviewedCount,
     representativenessTotalCount,
     coverageReviewCompleted,

@@ -26,6 +26,8 @@ export const EASA_REGULATORY_CONSTANTS = {
   zCritical: 1.96,
   allAdultRelativeAccuracy: 0.01,
   genderRelativeAccuracy: 0.02,
+  baggageRelativeAccuracy: 0.01,
+  baggageMinSample: 2000,
   largeAircraftSeatThreshold: 40,
   largeAircraftMinSample: 2000,
   smallAircraftSeatMultiplier: 50,
@@ -171,19 +173,37 @@ export function validateSamplingPlanInputs(plan: SamplingPlan): string[] {
 
 export function calculateRegulatoryMinimum(
   seatingCapacity: number,
-  methodology: MethodologyConfig
+  methodology: MethodologyConfig,
+  calculationMode: CalculationMode = 'easa_regulatory'
 ): { minimum: number; formulaText: string } {
   const safeSeats = Number.isFinite(seatingCapacity) && seatingCapacity >= 1 ? Math.round(seatingCapacity) : 1;
-  if (safeSeats >= methodology.largeAircraftSeatThreshold) {
+  const seatThreshold =
+    calculationMode === 'easa_regulatory'
+      ? EASA_REGULATORY_CONSTANTS.largeAircraftSeatThreshold
+      : methodology.largeAircraftSeatThreshold;
+  const largeMinSample =
+    calculationMode === 'easa_regulatory'
+      ? EASA_REGULATORY_CONSTANTS.largeAircraftMinSample
+      : methodology.largeAircraftMinSample;
+  const smallMultiplier =
+    calculationMode === 'easa_regulatory'
+      ? EASA_REGULATORY_CONSTANTS.smallAircraftSeatMultiplier
+      : methodology.smallAircraftSeatMultiplier;
+  const labelPrefix =
+    calculationMode === 'easa_regulatory'
+      ? 'immutable EASA AMC2 CAT.POL.MAB.100(e) rule'
+      : 'configured methodology rule';
+
+  if (safeSeats >= seatThreshold) {
     return {
-      minimum: methodology.largeAircraftMinSample,
-      formulaText: `Aircraft seating capacity (${safeSeats}) >= ${methodology.largeAircraftSeatThreshold} seats -> configured numerical floor of ${methodology.largeAircraftMinSample.toLocaleString()} passengers.`,
+      minimum: largeMinSample,
+      formulaText: `Aircraft seating capacity (${safeSeats}) >= ${seatThreshold} seats -> ${largeMinSample.toLocaleString()} passengers (${labelPrefix}).`,
     };
   }
-  const minVal = safeSeats * methodology.smallAircraftSeatMultiplier;
+  const minVal = safeSeats * smallMultiplier;
   return {
     minimum: minVal,
-    formulaText: `Aircraft seating capacity (${safeSeats}) < ${methodology.largeAircraftSeatThreshold} seats -> ${methodology.smallAircraftSeatMultiplier} × ${safeSeats} = ${minVal.toLocaleString()} passengers.`,
+    formulaText: `Aircraft seating capacity (${safeSeats}) < ${seatThreshold} seats -> ${smallMultiplier} × ${safeSeats} = ${minVal.toLocaleString()} passengers (${labelPrefix}).`,
   };
 }
 
@@ -261,27 +281,37 @@ export function evaluateSamplingPlan(
   const regulatoryWarnings: string[] = [];
 
   if (calculationMode === 'easa_regulatory') {
-    if (plan.confidenceLevel !== 95) {
+    if (plan.confidenceLevel !== EASA_REGULATORY_CONSTANTS.confidenceLevel) {
       validationErrors.push(
-        `EASA regulatory calculation mode requires 95% confidence (z = 1.96 per GM2 CAT.POL.MAB.100(e)); received ${plan.confidenceLevel}%. Switch to Internal Sensitivity Analysis to evaluate non-95% intervals.`
+        `EASA regulatory mode requires 95% confidence (z = 1.96 per GM2 CAT.POL.MAB.100(e)); received ${plan.confidenceLevel}%. Switch to Internal Sensitivity Analysis to evaluate non-95% intervals.`
       );
     }
     if (plan.targetRelativeAccuracy > EASA_REGULATORY_CONSTANTS.allAdultRelativeAccuracy + 1e-9) {
-      regulatoryWarnings.push(
-        `All-Adult relative accuracy target (${(plan.targetRelativeAccuracy * 100).toFixed(2)}%) exceeds the EASA AMC2 CAT.POL.MAB.100(e) target of 1.00%.`
-      );
+      const msg = `All-Adult relative accuracy target (${(plan.targetRelativeAccuracy * 100).toFixed(2)}%) exceeds the mandatory EASA AMC2 CAT.POL.MAB.100(e) limit of 1.00%.`;
+      validationErrors.push(msg);
+      regulatoryWarnings.push(msg);
     }
     if (
       plan.includeSeparateGenderTargets &&
       plan.genderRelativeAccuracy > EASA_REGULATORY_CONSTANTS.genderRelativeAccuracy + 1e-9
     ) {
-      regulatoryWarnings.push(
-        `Separate Male/Female relative accuracy target (${(plan.genderRelativeAccuracy * 100).toFixed(2)}%) exceeds the EASA AMC2 CAT.POL.MAB.100(e) target of 2.00%.`
-      );
+      const msg = `Separate Male/Female relative accuracy target (${(plan.genderRelativeAccuracy * 100).toFixed(2)}%) exceeds the mandatory EASA AMC2 CAT.POL.MAB.100(e) limit of 2.00%.`;
+      validationErrors.push(msg);
+      regulatoryWarnings.push(msg);
+    }
+    if (plan.baggageTargetRelAccuracy > EASA_REGULATORY_CONSTANTS.baggageRelativeAccuracy + 1e-9) {
+      const msg = `Checked-baggage relative accuracy target (${(plan.baggageTargetRelAccuracy * 100).toFixed(2)}%) exceeds the mandatory EASA AMC2 CAT.POL.MAB.100(e) limit of 1.00%.`;
+      validationErrors.push(msg);
+      regulatoryWarnings.push(msg);
+    }
+    if (plan.baggageMinimumSample < EASA_REGULATORY_CONSTANTS.baggageMinSample) {
+      const msg = `Checked-baggage minimum sample (${plan.baggageMinimumSample.toLocaleString()} pieces) is below the mandatory EASA AMC2 CAT.POL.MAB.100(e) minimum of ${EASA_REGULATORY_CONSTANTS.baggageMinSample.toLocaleString()} pieces.`;
+      validationErrors.push(msg);
+      regulatoryWarnings.push(msg);
     }
   }
 
-  const reg = calculateRegulatoryMinimum(plan.seatingCapacity, methodology);
+  const reg = calculateRegulatoryMinimum(plan.seatingCapacity, methodology, calculationMode);
 
   const allAdultCalc = calculateStatisticalSampleSize(
     plan.estimatedMeanKg,
@@ -367,8 +397,12 @@ export function evaluateSamplingPlan(
     effectiveConfidenceLevel,
     plan.baggageTargetRelAccuracy
   );
+  const effectiveBaggageMinimum =
+    calculationMode === 'easa_regulatory'
+      ? EASA_REGULATORY_CONSTANTS.baggageMinSample
+      : plan.baggageMinimumSample;
   const baggageRequiredSample =
-    bagCalc.nCeil !== null ? Math.max(bagCalc.nCeil, plan.baggageMinimumSample) : null;
+    bagCalc.nCeil !== null ? Math.max(bagCalc.nCeil, effectiveBaggageMinimum) : null;
 
   const allocationAlerts = validateSampleAllocation(
     plan.allocations,

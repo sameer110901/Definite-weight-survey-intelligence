@@ -9,11 +9,14 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import {
   computeCategorySufficiency,
+  EASA_REGULATORY_CONSTANTS,
   evaluateSamplingPlan,
   getSamplingStatusLabel,
 } from '../engine/sampling';
 import { evaluateSampleSufficiency } from '../engine/statistics';
 import type {
+  AllAdultRatioMode,
+  APrioriEstimateProvenance,
   CalculationMode,
   Direction,
   PassengerCategory,
@@ -148,7 +151,8 @@ export const SamplingPlannerPage: React.FC = () => {
       activeMethodology,
       eligibilityMap,
       activeQuality,
-      state.representativenessReviews[activeSurvey.id]
+      state.representativenessReviews[activeSurvey.id],
+      state.baggageMeasurements
     );
   }, [
     activeSurvey,
@@ -158,6 +162,7 @@ export const SamplingPlannerPage: React.FC = () => {
     eligibilityMap,
     activeQuality,
     state.representativenessReviews,
+    state.baggageMeasurements,
   ]);
 
   const surveyBagsCount = useMemo(
@@ -177,6 +182,16 @@ export const SamplingPlannerPage: React.FC = () => {
       : 0;
   const remainingObs = Math.max(0, calc.finalRequiredSample - actualEligibleAdultCount);
   const hasCriticalOrHighIssues = activeQuality ? activeQuality.flaggedRecords > 0 : false;
+  const isEasaMode = (draft.calculationMode || 'easa_regulatory') === 'easa_regulatory';
+  const provenance: APrioriEstimateProvenance = draft.aPrioriProvenance || {
+    sourceType: 'unverified_default',
+    populationSimilarity: 'Unverified',
+    approvedForPlanning: false,
+    assumptionsNote: '',
+  };
+  const ratioConfig = draft.allAdultRatioConfig || {
+    mode: 'normal_80_20' as AllAdultRatioMode,
+  };
   const statusLabel = getSamplingStatusLabel(
     actualEligibleAdultCount,
     calc.finalRequiredSample,
@@ -273,6 +288,24 @@ export const SamplingPlannerPage: React.FC = () => {
               <li key={i}>{err}</li>
             ))}
           </ul>
+          {isEasaMode && (
+            <button
+              type="button"
+              onClick={() =>
+                setDraft((prev) => ({
+                  ...prev,
+                  confidenceLevel: EASA_REGULATORY_CONSTANTS.confidenceLevel,
+                  targetRelativeAccuracy: EASA_REGULATORY_CONSTANTS.allAdultRelativeAccuracy,
+                  genderRelativeAccuracy: EASA_REGULATORY_CONSTANTS.genderRelativeAccuracy,
+                  baggageTargetRelAccuracy: EASA_REGULATORY_CONSTANTS.baggageRelativeAccuracy,
+                  baggageMinimumSample: EASA_REGULATORY_CONSTANTS.baggageMinSample,
+                }))
+              }
+              className="mt-2.5 rounded border border-red-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#C74646] hover:bg-red-50"
+            >
+              Restore Mandatory EASA Parameters (95% / ≤1% / ≤2% / ≥2,000 bags)
+            </button>
+          )}
         </div>
       )}
 
@@ -331,15 +364,19 @@ export const SamplingPlannerPage: React.FC = () => {
         </div>
 
         <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
-          <div className="text-xs text-[#64748B]">Achieved Rel. Margin</div>
+          <div className="text-xs text-[#64748B]">EASA GM2 Accuracy (er)</div>
           <div className="mt-1.5 font-mono text-xl font-bold text-[#172B3A] tabular-nums">
+            {sufficiency?.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null &&
+            sufficiency?.easaRelativeAccuracy.achievedRelativeAccuracyPct !== undefined
+              ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%`
+              : 'N/A'}
+          </div>
+          <div className="mt-1 text-[11px] text-[#64748B]">
+            Limit ≤{(draft.targetRelativeAccuracy * 100).toFixed(1)}% · t-CI:{' '}
             {sufficiency?.achievedRelativeMarginPct !== null &&
             sufficiency?.achievedRelativeMarginPct !== undefined
               ? `±${sufficiency.achievedRelativeMarginPct.toFixed(2)}%`
               : 'N/A'}
-          </div>
-          <div className="mt-1 text-[11px] text-[#64748B]">
-            Target: ±{(draft.targetRelativeAccuracy * 100).toFixed(1)}%
           </div>
         </div>
       </div>
@@ -667,6 +704,11 @@ export const SamplingPlannerPage: React.FC = () => {
                 }
                 className="w-full rounded-md border border-[#E2E8F0] px-3 py-2 font-mono text-xs"
               />
+              {isEasaMode && (
+                <p className="mt-1 text-[10px] text-[#64748B]">
+                  EASA mandatory max: 1.0% all-adult.
+                </p>
+              )}
             </div>
 
             <div className="sm:col-span-2">
@@ -1103,11 +1145,355 @@ export const SamplingPlannerPage: React.FC = () => {
                     : 'N/A'}
                 </div>
                 <div className="text-[10px] text-[#64748B]">
-                  Stat: {fmtInt(calc.baggageStatisticalSample)} · Min: {draft.baggageMinimumSample.toLocaleString()}
+                  Stat: {fmtInt(calc.baggageStatisticalSample)} · Min:{' '}
+                  {(isEasaMode ? EASA_REGULATORY_CONSTANTS.baggageMinSample : draft.baggageMinimumSample).toLocaleString()}
                 </div>
               </div>
             </div>
+            {sufficiency?.baggageSufficiency && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-[#E2E8F0] bg-[#F5F7FA] px-3 py-2 text-[11px] text-[#172B3A]">
+                <span>
+                  Baggage GM2 er:{' '}
+                  <strong className="font-mono">
+                    {sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null
+                      ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}
+                  </strong>{' '}
+                  (limit ≤{sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%) ·{' '}
+                  {sufficiency.baggageSufficiency.actualPieces.toLocaleString()} /{' '}
+                  {sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs
+                </span>
+                <StatusLabel
+                  status={sufficiency.baggageSufficiency.overallMet ? 'Met' : 'In Progress'}
+                />
+              </div>
+            )}
           </div>
+        </section>
+      </div>
+
+      {/* A Priori Estimate Provenance & EASA All-Adult Ratio Assessment (AMC2 / GM3) */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-[#172B3A]">
+                A Priori Estimate Provenance
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                Document the source, similarity, and approval status of preliminary mean/SD inputs used to size the sample.
+              </p>
+            </div>
+            <StatusLabel
+              status={provenance.approvedForPlanning ? 'Verified' : 'Review Required'}
+            />
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="sp-prov-source" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Source Type
+              </label>
+              <select
+                id="sp-prov-source"
+                value={provenance.sourceType}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    aPrioriProvenance: {
+                      ...provenance,
+                      sourceType: e.target.value as APrioriEstimateProvenance['sourceType'],
+                    },
+                  })
+                }
+                className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="previous_survey">Previous Operator Survey</option>
+                <option value="pilot_survey">Pilot Survey</option>
+                <option value="published_reference">Published Aviation Reference</option>
+                <option value="expert_judgement">Expert Judgement</option>
+                <option value="unverified_default">Unverified Default</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="sp-prov-sim" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Population Similarity
+              </label>
+              <select
+                id="sp-prov-sim"
+                value={provenance.populationSimilarity}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    aPrioriProvenance: {
+                      ...provenance,
+                      populationSimilarity: e.target.value as APrioriEstimateProvenance['populationSimilarity'],
+                    },
+                  })
+                }
+                className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="High">High</option>
+                <option value="Moderate">Moderate</option>
+                <option value="Low">Low</option>
+                <option value="Unverified">Unverified</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="sp-prov-ref" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Source Survey / Reference
+              </label>
+              <input
+                id="sp-prov-ref"
+                type="text"
+                value={provenance.sourceSurveyRef || ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    aPrioriProvenance: { ...provenance, sourceSurveyRef: e.target.value },
+                  })
+                }
+                placeholder="e.g. SRV-2023-WINT-01"
+                className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label htmlFor="sp-prov-date" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                  Source Date
+                </label>
+                <input
+                  id="sp-prov-date"
+                  type="date"
+                  value={provenance.sourceDate || ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      aPrioriProvenance: { ...provenance, sourceDate: e.target.value },
+                    })
+                  }
+                  className="w-full rounded border border-[#E2E8F0] px-2 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label htmlFor="sp-prov-n" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                  Source n
+                </label>
+                <input
+                  id="sp-prov-n"
+                  type="number"
+                  min={0}
+                  value={provenance.sourceSampleSize ?? ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      aPrioriProvenance: {
+                        ...provenance,
+                        sourceSampleSize: e.target.value === '' ? undefined : Number(e.target.value),
+                      },
+                    })
+                  }
+                  className="w-full rounded border border-[#E2E8F0] px-2 py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="sp-prov-note" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Assumptions &amp; Provenance Note
+              </label>
+              <input
+                id="sp-prov-note"
+                type="text"
+                value={provenance.assumptionsNote || ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    aPrioriProvenance: { ...provenance, assumptionsNote: e.target.value },
+                  })
+                }
+                placeholder="Explain applicability, seasonal adjustment, or limits..."
+                className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[#172B3A] sm:col-span-2">
+              <input
+                type="checkbox"
+                checked={provenance.approvedForPlanning}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    aPrioriProvenance: { ...provenance, approvedForPlanning: e.target.checked },
+                  })
+                }
+                className="h-4 w-4 accent-[#2463A6]"
+              />
+              <span>Approved for planning baseline by Survey Manager</span>
+            </label>
+          </div>
+        </section>
+
+        <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold text-[#172B3A]">
+                All-Adult Ratio Assessment (AMC2 / GM3)
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                Standard 80/20 (normal ops) and 50/50 (holiday charters) do not trigger the 84% rule. Alternative ratios require ≥100 representative flights and ≥84th percentile conservatism.
+              </p>
+            </div>
+            <StatusLabel
+              status={
+                sufficiency?.allAdultRatioAssessment.eligibleForAllAdultUse
+                  ? 'Verified'
+                  : 'Review Required'
+              }
+            />
+          </div>
+
+          <div className="mt-4 grid gap-3 sm:grid-cols-2">
+            <div className="sm:col-span-2">
+              <label htmlFor="sp-ratio-mode" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                Male / Female Ratio Basis
+              </label>
+              <select
+                id="sp-ratio-mode"
+                value={ratioConfig.mode}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    allAdultRatioConfig: {
+                      ...ratioConfig,
+                      mode: e.target.value as AllAdultRatioMode,
+                    },
+                  })
+                }
+                className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="normal_80_20">Normal Operations — 80% Male / 20% Female (AMC2)</option>
+                <option value="holiday_50_50">Holiday Charters — 50% Male / 50% Female (AMC2)</option>
+                <option value="alternative_custom">Alternative Operator Ratio — GM3 84% Assessment</option>
+              </select>
+            </div>
+
+            {ratioConfig.mode === 'alternative_custom' && (
+              <>
+                <div>
+                  <label htmlFor="sp-ratio-male" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                    Proposed Male Share (%)
+                  </label>
+                  <input
+                    id="sp-ratio-male"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={ratioConfig.customMaleSharePct ?? 75}
+                    onChange={(e) => {
+                      const m = Number(e.target.value);
+                      setDraft({
+                        ...draft,
+                        allAdultRatioConfig: {
+                          ...ratioConfig,
+                          customMaleSharePct: m,
+                          customFemaleSharePct: Math.max(0, 100 - m),
+                        },
+                      });
+                    }}
+                    className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="sp-ratio-flights" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                    Representative Flights (min 100)
+                  </label>
+                  <input
+                    id="sp-ratio-flights"
+                    type="number"
+                    min={0}
+                    value={ratioConfig.representativeFlightCount ?? ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        allAdultRatioConfig: {
+                          ...ratioConfig,
+                          representativeFlightCount:
+                            e.target.value === '' ? undefined : Number(e.target.value),
+                        },
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="sp-ratio-p84" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                    Observed 84th-Pct Male Share (%)
+                  </label>
+                  <input
+                    id="sp-ratio-p84"
+                    type="number"
+                    min={0}
+                    max={100}
+                    step="0.5"
+                    value={ratioConfig.observed84thPercentileMalePct ?? ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        allAdultRatioConfig: {
+                          ...ratioConfig,
+                          observed84thPercentileMalePct:
+                            e.target.value === '' ? undefined : Number(e.target.value),
+                        },
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="sp-ratio-ev" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                    Evidence Reference
+                  </label>
+                  <input
+                    id="sp-ratio-ev"
+                    type="text"
+                    value={ratioConfig.evidenceSourceRef || ''}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        allAdultRatioConfig: {
+                          ...ratioConfig,
+                          evidenceSourceRef: e.target.value,
+                        },
+                      })
+                    }
+                    placeholder="e.g. DOC-OPS-2026-R84"
+                    className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          {sufficiency?.allAdultRatioAssessment && (
+            <div className="mt-3 rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-[#10243A]">
+                  {sufficiency.allAdultRatioAssessment.ratioLabel} ({sufficiency.allAdultRatioAssessment.regulatoryRef})
+                </span>
+                <span className="text-[11px] text-[#475569]">
+                  84% rule: {sufficiency.allAdultRatioAssessment.rule84Applied ? 'Applied (GM3)' : 'Not applied'}
+                </span>
+              </div>
+              <div className="text-[11px] text-[#475569]">
+                {sufficiency.allAdultRatioAssessment.statusLabel}
+              </div>
+              {sufficiency.allAdultRatioAssessment.warnings.map((w, i) => (
+                <div key={i} className="text-[11px] text-[#D98B20]">
+                  • {w}
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       </div>
 

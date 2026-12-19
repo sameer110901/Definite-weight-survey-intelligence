@@ -17,18 +17,78 @@ import {
 import {
   buildStorageStatusReport,
   readSupabaseServerConfig,
+  refreshSupabaseAccessToken,
   ROLE_PERMISSIONS_SERVER,
+  signInWithSupabasePassword,
   SupabasePostgrestWorkspaceBackend,
+  TelemetryPersistenceQueue,
   validateStartupEnvironment,
+  validateWorkspaceWritePermissions,
   verifySupabaseAccessToken,
   type SupabaseServerConfig,
   type TelemetryPersistenceRecord,
+  type TelemetryPersistenceStatus,
   type VerifiedAuthUser,
   type WorkspaceRepositoryBackend,
 } from './src/server/supabaseWorkspace.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const ACCESS_COOKIE_NAME = 'dw_access_token';
+const REFRESH_COOKIE_NAME = 'dw_refresh_token';
+
+function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+function setSessionCookies(res: Response, accessToken: string, refreshToken: string, expiresInSec: number) {
+  const maxAgeAccess = Math.max(60, Math.min(86400, Math.floor(expiresInSec || 3600)));
+  const maxAgeRefresh = 60 * 60 * 24 * 14;
+  res.append(
+    'Set-Cookie',
+    `${ACCESS_COOKIE_NAME}=${encodeURIComponent(accessToken)}; Path=/; Max-Age=${maxAgeAccess}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+  res.append(
+    'Set-Cookie',
+    `${REFRESH_COOKIE_NAME}=${encodeURIComponent(refreshToken)}; Path=/; Max-Age=${maxAgeRefresh}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+function clearSessionCookies(res: Response) {
+  res.append(
+    'Set-Cookie',
+    `${ACCESS_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+  res.append(
+    'Set-Cookie',
+    `${REFRESH_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+function resolveAuthHeader(req: Request): string | undefined {
+  if (typeof req.headers.authorization === 'string' && req.headers.authorization.trim()) {
+    return req.headers.authorization;
+  }
+  const cookies = parseCookieHeader(
+    typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+  );
+  const accessToken = cookies[ACCESS_COOKIE_NAME];
+  return accessToken ? `Bearer ${accessToken}` : undefined;
+}
 
 export function createServerApp(
   options: {
@@ -40,7 +100,10 @@ export function createServerApp(
       config: SupabaseServerConfig
     ) => Promise<{ ok: true; user: VerifiedAuthUser; token: string } | { ok: false; status: number; error: string }>;
     telemetryOrganisationId?: string;
-    onTelemetryPersist?: (record: TelemetryPersistenceRecord) => Promise<unknown>;
+    onTelemetryPersist?: (record: TelemetryPersistenceRecord) => Promise<{ ok: boolean; duplicate?: boolean } | unknown>;
+    telemetryRetryOptions?: { maxRetries?: number; baseDelayMs?: number };
+    signInOverride?: typeof signInWithSupabasePassword;
+    refreshOverride?: typeof refreshSupabaseAccessToken;
   } = {}
 ) {
   const app = express();
@@ -48,12 +111,29 @@ export function createServerApp(
   const probeLimiter = new FixedWindowRateLimiter(20, 60_000);
   const ingestLimiter = new FixedWindowRateLimiter(240, 60_000);
   const workspaceLimiter = new FixedWindowRateLimiter(60, 60_000);
+  const authLimiter = new FixedWindowRateLimiter(20, 60_000);
 
-  if (options.onTelemetryPersist && options.telemetryOrganisationId) {
-    const orgId = options.telemetryOrganisationId;
-    const persistFn = options.onTelemetryPersist;
+  const telemetryQueue = options.onTelemetryPersist
+    ? new TelemetryPersistenceQueue(options.onTelemetryPersist, options.telemetryRetryOptions)
+    : null;
+  let telemetryUnscopedDropped = 0;
+
+  if (telemetryQueue) {
     store.subscribe((event) => {
       const payload = event.payload || {};
+      const payloadOrg =
+        typeof payload.organisationId === 'string' && payload.organisationId.trim()
+          ? payload.organisationId.trim()
+          : '';
+      const stationOrg = store.getStationOrganisationId(event.stationId) || '';
+      const orgId = payloadOrg || stationOrg || (options.telemetryOrganisationId || '').trim();
+      if (!orgId) {
+        telemetryUnscopedDropped += 1;
+        console.error(
+          `[telemetry persistence] Missing organisationId for station '${event.stationId}' seq=${event.seq}; event not persisted.`
+        );
+        return;
+      }
       const idempotencyKey =
         typeof payload.idempotencyKey === 'string' && payload.idempotencyKey.trim()
           ? payload.idempotencyKey.trim()
@@ -62,7 +142,7 @@ export function createServerApp(
         typeof payload.capturedAt === 'string' && payload.capturedAt.trim()
           ? payload.capturedAt.trim()
           : event.receivedAt;
-      void persistFn({
+      void telemetryQueue.enqueue({
         organisationId: orgId,
         stationId: event.stationId,
         eventType: event.kind,
@@ -71,14 +151,31 @@ export function createServerApp(
         payload,
         recordedAt,
         receivedAt: event.receivedAt,
-      }).catch((err) => {
-        console.error(
-          'Telemetry persistence error:',
-          err instanceof Error ? err.message : 'Unknown error'
-        );
       });
     });
   }
+
+  const getTelemetryPersistenceStatus = (): TelemetryPersistenceStatus & {
+    unscopedRejectedCount: number;
+  } => {
+    if (!telemetryQueue) {
+      return {
+        enabled: false,
+        persistedCount: 0,
+        duplicateCount: 0,
+        failedCount: 0,
+        pendingCount: 0,
+        retriedCount: 0,
+        lastError: null,
+        lastSuccessAt: null,
+        unscopedRejectedCount: telemetryUnscopedDropped,
+      };
+    }
+    return {
+      ...telemetryQueue.getStatus(),
+      unscopedRejectedCount: telemetryUnscopedDropped,
+    };
+  };
 
   const getSupabaseConfig = () => options.supabaseConfigOverride || readSupabaseServerConfig();
   const getWorkspaceBackend = (config: SupabaseServerConfig): WorkspaceRepositoryBackend =>
@@ -87,6 +184,8 @@ export function createServerApp(
     options.verifyTokenOverride
       ? options.verifyTokenOverride(authHeader, config)
       : verifySupabaseAccessToken(authHeader, config);
+  const signInImpl = options.signInOverride || signInWithSupabasePassword;
+  const refreshImpl = options.refreshOverride || refreshSupabaseAccessToken;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -98,7 +197,16 @@ export function createServerApp(
     next();
   });
 
-  app.use(express.json({ limit: '256kb' }));
+  // Route-scoped JSON body parsers: /api/workspace* allows 2mb; all other routes cap at 256kb
+  const workspaceJsonParser = express.json({ limit: '2mb' });
+  const defaultJsonParser = express.json({ limit: '256kb' });
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path === '/api/workspace' || req.path.startsWith('/api/workspace/')) {
+      workspaceJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   const getClientIp = (req: Request): string => req.ip || req.socket.remoteAddress || 'unknown';
 
@@ -163,6 +271,7 @@ export function createServerApp(
       uptimeSec: Math.floor(process.uptime()),
       storageMode: supabaseConfig.configured ? 'supabase_configured' : 'demo_only',
       inboundGatewayArmed: gatewayConfig.inboundConfigured && gatewayConfig.inboundMeetsMinLength,
+      telemetryPersistence: getTelemetryPersistenceStatus(),
       serverTime: new Date().toISOString(),
     });
   });
@@ -183,8 +292,7 @@ export function createServerApp(
       next();
       return;
     }
-    const authHeader =
-      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const authHeader = resolveAuthHeader(req);
     const authResult = await verifyToken(authHeader, supaConfig);
     if (!authResult.ok) {
       res.status(authResult.status).json({ error: authResult.error });
@@ -218,7 +326,10 @@ export function createServerApp(
   app.get('/api/stations/readiness', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const config = readServerGatewayConfig();
-    res.json(store.buildReadinessReport(config));
+    res.json({
+      ...store.buildReadinessReport(config),
+      telemetryPersistence: getTelemetryPersistenceStatus(),
+    });
   });
 
   app.post(
@@ -380,6 +491,164 @@ export function createServerApp(
   // (Fail-closed 503 when Supabase is unconfigured; 401/403/409 enforced server-side)
   // =========================================================================
 
+  // =========================================================================
+  // Supabase Auth Session Proxy (HttpOnly cookies; zero tokens in localStorage)
+  // =========================================================================
+
+  app.post('/api/auth/login', requireSameOrigin, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({
+        error: 'Supabase authentication is not configured on the server. Configure SUPABASE_URL and SUPABASE_ANON_KEY.',
+      });
+      return;
+    }
+    const rate = authLimiter.allow(getClientIp(req));
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait and retry.' });
+      return;
+    }
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+    const result = await signInImpl(email, password, config);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    setSessionCookies(
+      res,
+      result.session.accessToken,
+      result.session.refreshToken,
+      result.session.expiresIn
+    );
+    const backend = getWorkspaceBackend(config);
+    const organisations = backend.listMemberships
+      ? await backend.listMemberships(result.session.user.id, result.session.accessToken)
+      : [];
+    res.json({
+      authenticated: true,
+      user: result.session.user,
+      organisations,
+    });
+  });
+
+  app.post('/api/auth/refresh', requireSameOrigin, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({ error: 'Supabase authentication is not configured.' });
+      return;
+    }
+    const cookies = parseCookieHeader(
+      typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+    );
+    const refreshToken = cookies[REFRESH_COOKIE_NAME];
+    if (!refreshToken) {
+      res.status(401).json({ error: 'No refresh session cookie present.' });
+      return;
+    }
+    const result = await refreshImpl(refreshToken, config);
+    if (!result.ok) {
+      clearSessionCookies(res);
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    setSessionCookies(
+      res,
+      result.session.accessToken,
+      result.session.refreshToken,
+      result.session.expiresIn
+    );
+    res.json({ authenticated: true, user: result.session.user });
+  });
+
+  app.post('/api/auth/logout', requireSameOrigin, (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    clearSessionCookies(res);
+    res.json({ authenticated: false, loggedOut: true });
+  });
+
+  app.get('/api/auth/session', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.json({ configured: false, authenticated: false, user: null, organisations: [] });
+      return;
+    }
+
+    const hasExplicitBearer =
+      typeof req.headers.authorization === 'string' && req.headers.authorization.trim().length > 0;
+    const authHeader = resolveAuthHeader(req);
+    let authResult = authHeader ? await verifyToken(authHeader, config) : null;
+
+    if ((!authResult || (!authResult.ok && authResult.status === 401)) && !hasExplicitBearer) {
+      const cookies = parseCookieHeader(
+        typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined
+      );
+      const refreshToken = cookies[REFRESH_COOKIE_NAME];
+      if (refreshToken) {
+        const refreshed = await refreshImpl(refreshToken, config);
+        if (refreshed.ok) {
+          setSessionCookies(
+            res,
+            refreshed.session.accessToken,
+            refreshed.session.refreshToken,
+            refreshed.session.expiresIn
+          );
+          authResult = {
+            ok: true,
+            user: refreshed.session.user,
+            token: refreshed.session.accessToken,
+          };
+        } else {
+          clearSessionCookies(res);
+          res.json({ configured: true, authenticated: false, user: null, organisations: [] });
+          return;
+        }
+      }
+    }
+
+    if (!authResult || !authResult.ok) {
+      res.json({ configured: true, authenticated: false, user: null, organisations: [] });
+      return;
+    }
+    const backend = getWorkspaceBackend(config);
+    const organisations = backend.listMemberships
+      ? await backend.listMemberships(authResult.user.id, authResult.token)
+      : [];
+    res.json({
+      configured: true,
+      authenticated: true,
+      user: authResult.user,
+      organisations,
+    });
+  });
+
+  app.get('/api/organisations', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({ error: 'Central database (Supabase) is not configured.' });
+      return;
+    }
+    const authResult = await verifyToken(resolveAuthHeader(req), config);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    const backend = getWorkspaceBackend(config);
+    const organisations = backend.listMemberships
+      ? await backend.listMemberships(authResult.user.id, authResult.token)
+      : [];
+    res.json({ organisations });
+  });
+
   app.get('/api/storage/status', (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json(buildStorageStatusReport(getSupabaseConfig()));
@@ -406,8 +675,7 @@ export function createServerApp(
       return null;
     }
 
-    const authHeader =
-      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const authHeader = resolveAuthHeader(req);
     const authResult = await verifyToken(authHeader, config);
     if (!authResult.ok) {
       res.status(authResult.status).json({ error: authResult.error });
@@ -474,7 +742,6 @@ export function createServerApp(
   app.put(
     '/api/workspace',
     requireSameOrigin,
-    express.json({ limit: '2mb' }),
     async (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const ctx = await requireWorkspaceMember(req, res, 'canWriteWorkspace');
@@ -498,6 +765,21 @@ export function createServerApp(
       }
 
       try {
+        // Section-level RBAC check before writing snapshot (prevents Data Collector modifying org/users/settings)
+        const existing = await ctx.backend.getSnapshot(ctx.organisationId, ctx.token);
+        const rbacCheck = validateWorkspaceWritePermissions(
+          ctx.membership.role,
+          existing?.payload ?? null,
+          payload
+        );
+        if (!rbacCheck.allowed) {
+          res.status(403).json({
+            error: rbacCheck.error,
+            forbiddenSections: rbacCheck.forbiddenSections,
+          });
+          return;
+        }
+
         const result = await ctx.backend.saveSnapshotOptimistic({
           organisationId: ctx.organisationId,
           expectedRevision,
@@ -524,7 +806,6 @@ export function createServerApp(
   app.post(
     '/api/workspace/migrate',
     requireSameOrigin,
-    express.json({ limit: '2mb' }),
     async (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const ctx = await requireWorkspaceMember(req, res, 'canMigrateWorkspace');
@@ -568,8 +849,13 @@ export function createServerApp(
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  // Safe JSON error handler (handles malformed JSON payloads without leaking stack traces)
+  // Safe JSON error handler (handles malformed/oversized JSON payloads without leaking stack traces)
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    const errObj = err as { type?: string; status?: number };
+    if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+      res.status(413).json({ error: 'Request payload exceeds allowed size limit.' });
+      return;
+    }
     if (err instanceof SyntaxError && 'body' in err) {
       res.status(400).json({ error: 'Malformed JSON request body.' });
       return;
@@ -600,7 +886,7 @@ async function startServer() {
       ? new SupabasePostgrestWorkspaceBackend(supabaseConfig)
       : null;
 
-  const { app } = createServerApp(
+  const { app, store } = createServerApp(
     telemetryBackend
       ? {
           telemetryOrganisationId: telemetryOrgId,
@@ -608,6 +894,36 @@ async function startServer() {
         }
       : {}
   );
+
+  // Restore persisted telemetry events after server restart (deduplicated, no re-emit)
+  if (telemetryBackend && telemetryOrgId) {
+    try {
+      const restored = await telemetryBackend.loadTelemetryEvents(telemetryOrgId, 0);
+      let count = 0;
+      for (const rec of restored) {
+        if (
+          store.restorePersistedEvent({
+            seq: rec.seq,
+            kind: rec.eventType,
+            stationId: rec.stationId,
+            organisationId: rec.organisationId,
+            idempotencyKey: rec.idempotencyKey,
+            payload: rec.payload,
+            receivedAt: rec.receivedAt,
+          })
+        ) {
+          count += 1;
+        }
+      }
+      if (count > 0) {
+        console.log(`[startup] Restored ${count} persisted telemetry event(s) for ${telemetryOrgId}.`);
+      }
+    } catch (err) {
+      console.warn(
+        `[startup warning] Failed to restore persisted telemetry events: ${err instanceof Error ? err.message : 'Unknown error'}`
+      );
+    }
+  }
   const isProd = process.env.NODE_ENV === 'production';
   const port = Number(process.env.PORT) || 3000;
 

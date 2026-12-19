@@ -1,6 +1,8 @@
 import type {
   AnalysisPopulation,
+  CalibrationRecord,
   DataQualityIssue,
+  EquipmentComplianceResult,
   IssueOverrideRecord,
   MeasurementDevice,
   MeasurementEligibilityResult,
@@ -11,6 +13,10 @@ import type {
   WeighingUnitSummary,
   WeighingUnitType,
 } from '../types/domain';
+import {
+  evaluateDeviceRegulatoryCompliance,
+  isPassengerWeighingDevice,
+} from './equipmentCompliance';
 
 export const RECOGNISABLE_PASSENGER_CATEGORIES: ReadonlySet<PassengerCategory> = new Set([
   'Adult (All)',
@@ -207,6 +213,7 @@ export function getPopulationLabel(population: AnalysisPopulation): string {
 export interface EligibilityContext {
   survey?: Survey;
   devicesByDeviceId: Map<string, MeasurementDevice>;
+  calibrationRecords?: CalibrationRecord[];
   thresholds: QualityThresholds;
   issueOverrides?: Record<string, IssueOverrideRecord>;
   duplicateMeasurementIds?: Set<string>;
@@ -255,8 +262,15 @@ export function evaluateMeasurementEligibility(
   measurement: PassengerMeasurement,
   context: EligibilityContext
 ): MeasurementEligibilityResult {
-  const { survey, devicesByDeviceId, thresholds, issueOverrides, duplicateMeasurementIds, issuesByMeasurementId } =
-    context;
+  const {
+    survey,
+    devicesByDeviceId,
+    calibrationRecords,
+    thresholds,
+    issueOverrides,
+    duplicateMeasurementIds,
+    issuesByMeasurementId,
+  } = context;
 
   const descriptiveBlocking: string[] = [];
   const surveyBlocking: string[] = [];
@@ -419,6 +433,41 @@ export function evaluateMeasurementEligibility(
     }
   }
 
+  let equipmentCompliance: EquipmentComplianceResult | undefined;
+  if (device && isPassengerWeighingDevice(device) && hasValidMassNumber) {
+    equipmentCompliance = evaluateDeviceRegulatoryCompliance(device, calibrationRecords || [], {
+      referenceDate: measurement.date || undefined,
+      referenceLoadKg: measurement.measuredMassKg,
+      thresholds,
+    });
+    if (!equipmentCompliance.compliant) {
+      // Check non-calibration spec/deviation failures against reviewer overrides
+      const eqOv =
+        isIssueExcusedByReviewer(`ISS-CAL-EQ-${measurement.id}`, issueOverrides) ||
+        isIssueExcusedByReviewer(`ISS-CAL-SPEC-${measurement.id}`, issueOverrides);
+      const specOrDevFailures = equipmentCompliance.checks.filter(
+        (c) =>
+          !c.passed &&
+          c.severity === 'equipment_compliance' &&
+          c.criterion !== 'Calibration Validity'
+      );
+      if (specOrDevFailures.length > 0) {
+        const failureText = specOrDevFailures
+          .map((c) => `${c.criterion}: ${c.detail}`)
+          .join(' ');
+        if (!eqOv) {
+          surveyBlocking.push(
+            `Non-compliant passenger weighing equipment (${device.deviceId}) at ${measurement.measuredMassKg.toFixed(1)} kg load: ${failureText}`
+          );
+        } else {
+          warningIssues.push(
+            `Equipment compliance finding on ${device.deviceId} accepted via reviewer override (${eqOv.reviewerName}): ${failureText}`
+          );
+        }
+      }
+    }
+  }
+
   const requireVerifiedCalibration = survey?.requireVerifiedCalibration ?? true;
   if (requireVerifiedCalibration && effectiveCalibrationStatus !== 'Verified') {
     const certOv = isIssueExcusedByReviewer(`ISS-CAL-CERT-${measurement.id}`, issueOverrides);
@@ -542,6 +591,7 @@ export function evaluateMeasurementEligibility(
     explanation,
     hasReviewerOverride,
     overrideRecords,
+    equipmentCompliance,
   };
 }
 

@@ -54,6 +54,222 @@ export const ROLE_PERMISSIONS_SERVER: Record<ServerUserRole, ServerRolePermissio
   },
 };
 
+function stableJson(value: unknown): string {
+  if (value === undefined) return 'undefined';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => stableJson(v)).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
+}
+
+/**
+ * Enforces section-level RBAC on workspace snapshot writes so lower-privilege roles
+ * (e.g., Data Collector) cannot overwrite organisation settings, users, or unrelated records.
+ */
+export function validateWorkspaceWritePermissions(
+  role: ServerUserRole,
+  existingPayload: unknown,
+  nextPayload: unknown
+): { allowed: true } | { allowed: false; forbiddenSections: string[]; error: string } {
+  if (role === 'Administrator') {
+    return { allowed: true };
+  }
+  if (role === 'Reviewer') {
+    return {
+      allowed: false,
+      forbiddenSections: ['workspace'],
+      error: "Access denied: role 'Reviewer' is read-only.",
+    };
+  }
+  // Initial workspace creation when no snapshot exists yet is only allowed for Administrator / Survey Manager
+  if (!existingPayload || typeof existingPayload !== 'object') {
+    if (role === 'Survey Manager') {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      forbiddenSections: ['initial_workspace'],
+      error: `Access denied: role '${role}' cannot initialise a new organisation workspace.`,
+    };
+  }
+  if (!nextPayload || typeof nextPayload !== 'object') {
+    return {
+      allowed: false,
+      forbiddenSections: ['payload'],
+      error: 'Workspace payload must be an object.',
+    };
+  }
+
+  const prev = existingPayload as Record<string, unknown>;
+  const next = nextPayload as Record<string, unknown>;
+  const forbidden: string[] = [];
+
+  const checkUnchanged = (keys: string[]) => {
+    for (const key of keys) {
+      if (stableJson(prev[key]) !== stableJson(next[key])) {
+        forbidden.push(key);
+      }
+    }
+  };
+
+  // Non-administrators may never modify organisation metadata, user accounts, or system settings
+  checkUnchanged(['organisation', 'users', 'settings', 'stationIntegrationSettings']);
+
+  if (role === 'Data Analyst') {
+    checkUnchanged(['devices', 'calibrationRecords']);
+    const prevSurveyIds = Array.isArray(prev.surveys)
+      ? (prev.surveys as { id?: string }[]).map((s) => s?.id).filter(Boolean)
+      : [];
+    const nextSurveyIds = new Set(
+      Array.isArray(next.surveys)
+        ? (next.surveys as { id?: string }[]).map((s) => s?.id).filter(Boolean)
+        : []
+    );
+    if (prevSurveyIds.some((id) => !nextSurveyIds.has(id))) {
+      forbidden.push('surveys (deletion)');
+    }
+  }
+
+  if (role === 'Data Collector') {
+    checkUnchanged([
+      'surveys',
+      'devices',
+      'calibrationRecords',
+      'samplingPlans',
+      'checklistBySurvey',
+      'reports',
+      'issueOverrides',
+      'representativenessReviews',
+    ]);
+  }
+
+  if (forbidden.length > 0) {
+    return {
+      allowed: false,
+      forbiddenSections: forbidden,
+      error: `Access denied: role '${role}' cannot modify protected workspace section(s): ${forbidden.join(', ')}.`,
+    };
+  }
+  return { allowed: true };
+}
+
+export interface TelemetryPersistenceStatus {
+  enabled: boolean;
+  persistedCount: number;
+  duplicateCount: number;
+  failedCount: number;
+  pendingCount: number;
+  retriedCount: number;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+}
+
+/**
+ * Bounded retry queue for persisting Smart Station telemetry events without silent drops.
+ * Uses exponential backoff and exposes explicit failure/pending telemetry counters.
+ */
+export class TelemetryPersistenceQueue {
+  private readonly persistFn: (record: TelemetryPersistenceRecord) => Promise<{ ok: boolean; duplicate?: boolean } | unknown>;
+  private readonly maxRetries: number;
+  private readonly baseDelayMs: number;
+  private readonly maxPending: number;
+  private readonly seenKeys = new Set<string>();
+  private persistedCount = 0;
+  private duplicateCount = 0;
+  private failedCount = 0;
+  private pendingCount = 0;
+  private retriedCount = 0;
+  private lastError: string | null = null;
+  private lastSuccessAt: string | null = null;
+
+  constructor(
+    persistFn: (record: TelemetryPersistenceRecord) => Promise<{ ok: boolean; duplicate?: boolean } | unknown>,
+    options: { maxRetries?: number; baseDelayMs?: number; maxPending?: number } = {}
+  ) {
+    this.persistFn = persistFn;
+    this.maxRetries = options.maxRetries ?? 3;
+    this.baseDelayMs = options.baseDelayMs ?? 150;
+    this.maxPending = options.maxPending ?? 250;
+  }
+
+  enqueue(record: TelemetryPersistenceRecord): Promise<{ ok: boolean; duplicate: boolean; attempts: number }> {
+    const dedupeKey = record.idempotencyKey
+      ? `${record.organisationId}::${record.idempotencyKey}`
+      : `${record.organisationId}::${record.stationId}::${record.eventType}::${record.seq}`;
+    if (this.seenKeys.has(dedupeKey)) {
+      this.duplicateCount += 1;
+      return Promise.resolve({ ok: true, duplicate: true, attempts: 0 });
+    }
+    if (this.pendingCount >= this.maxPending) {
+      this.failedCount += 1;
+      this.lastError = `Telemetry persistence queue full (${this.maxPending} pending).`;
+      return Promise.resolve({ ok: false, duplicate: false, attempts: 0 });
+    }
+    this.seenKeys.add(dedupeKey);
+    if (this.seenKeys.size > 5000) {
+      const oldest = this.seenKeys.values().next().value;
+      if (oldest !== undefined) this.seenKeys.delete(oldest);
+    }
+
+    this.pendingCount += 1;
+    return this.executeWithRetry(record, dedupeKey);
+  }
+
+  private async executeWithRetry(
+    record: TelemetryPersistenceRecord,
+    dedupeKey: string
+  ): Promise<{ ok: boolean; duplicate: boolean; attempts: number }> {
+    let attempt = 0;
+    try {
+      while (attempt <= this.maxRetries) {
+        attempt += 1;
+        try {
+          const result = await this.persistFn(record);
+          const duplicate =
+            typeof result === 'object' &&
+            result !== null &&
+            Boolean((result as { duplicate?: boolean }).duplicate);
+          if (duplicate) {
+            this.duplicateCount += 1;
+          } else {
+            this.persistedCount += 1;
+          }
+          this.lastSuccessAt = new Date().toISOString();
+          return { ok: true, duplicate, attempts: attempt };
+        } catch (err) {
+          this.lastError = err instanceof Error ? err.message : 'Telemetry persistence failed.';
+          if (attempt > this.maxRetries) {
+            this.failedCount += 1;
+            // Allow future re-delivery of the same event if upstream retries later
+            this.seenKeys.delete(dedupeKey);
+            return { ok: false, duplicate: false, attempts: attempt };
+          }
+          this.retriedCount += 1;
+          const delay = this.baseDelayMs * Math.pow(2, attempt - 1);
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
+      return { ok: false, duplicate: false, attempts: attempt };
+    } finally {
+      this.pendingCount = Math.max(0, this.pendingCount - 1);
+    }
+  }
+
+  getStatus(): TelemetryPersistenceStatus {
+    return {
+      enabled: true,
+      persistedCount: this.persistedCount,
+      duplicateCount: this.duplicateCount,
+      failedCount: this.failedCount,
+      pendingCount: this.pendingCount,
+      retriedCount: this.retriedCount,
+      lastError: this.lastError,
+      lastSuccessAt: this.lastSuccessAt,
+    };
+  }
+}
+
 export interface SupabaseServerConfig {
   configured: boolean;
   url: string | null;
@@ -279,6 +495,108 @@ export async function verifySupabaseAccessToken(
   }
 }
 
+export interface SupabaseAuthSessionResult {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  user: VerifiedAuthUser;
+}
+
+export async function signInWithSupabasePassword(
+  email: string,
+  password: string,
+  config: SupabaseServerConfig,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: true; session: SupabaseAuthSessionResult } | { ok: false; status: number; error: string }> {
+  if (!config.configured || !config.url || !config.anonKey) {
+    return { ok: false, status: 503, error: 'Supabase authentication is not configured on the server.' };
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    const res = await fetchImpl(`${config.url}/auth/v1/token?grant_type=password`, {
+      method: 'POST',
+      headers: {
+        apikey: config.anonKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ email, password }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) {
+      return { ok: false, status: 401, error: 'Invalid email or password.' };
+    }
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      user?: { id?: string; email?: string };
+    };
+    if (!data.access_token || !data.refresh_token || !data.user?.id) {
+      return { ok: false, status: 502, error: 'Incomplete session returned by authentication provider.' };
+    }
+    return {
+      ok: true,
+      session: {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+        expiresIn: Number(data.expires_in ?? 3600),
+        user: { id: data.user.id, email: data.user.email ?? null },
+      },
+    };
+  } catch {
+    return { ok: false, status: 503, error: 'Authentication provider could not be reached.' };
+  }
+}
+
+export async function refreshSupabaseAccessToken(
+  refreshToken: string,
+  config: SupabaseServerConfig,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: true; session: SupabaseAuthSessionResult } | { ok: false; status: number; error: string }> {
+  if (!config.configured || !config.url || !config.anonKey) {
+    return { ok: false, status: 503, error: 'Supabase authentication is not configured on the server.' };
+  }
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8_000);
+    const res = await fetchImpl(`${config.url}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: {
+        apikey: config.anonKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    if (!res.ok) {
+      return { ok: false, status: 401, error: 'Session refresh failed; please sign in again.' };
+    }
+    const data = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      user?: { id?: string; email?: string };
+    };
+    if (!data.access_token || !data.refresh_token || !data.user?.id) {
+      return { ok: false, status: 502, error: 'Incomplete refreshed session returned by authentication provider.' };
+    }
+    return {
+      ok: true,
+      session: {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+        expiresIn: Number(data.expires_in ?? 3600),
+        user: { id: data.user.id, email: data.user.email ?? null },
+      },
+    };
+  } catch {
+    return { ok: false, status: 503, error: 'Authentication provider could not be reached.' };
+  }
+}
+
 export function computePayloadChecksumSha256(payload: unknown): string {
   const serialized = JSON.stringify(payload ?? null);
   return createHash('sha256').update(serialized, 'utf8').digest('hex');
@@ -305,6 +623,7 @@ export interface OrganisationMembership {
   organisationId: string;
   role: ServerUserRole;
   status: 'active' | 'invited' | 'revoked';
+  organisationName?: string;
 }
 
 export interface WorkspaceSnapshotRecord {
@@ -333,6 +652,7 @@ export interface MigrationResult {
 
 export interface WorkspaceRepositoryBackend {
   getMembership(userId: string, organisationId: string, userToken?: string): Promise<OrganisationMembership | null>;
+  listMemberships?(userId: string, userToken?: string): Promise<OrganisationMembership[]>;
   getSnapshot(organisationId: string, userToken?: string): Promise<WorkspaceSnapshotRecord | null>;
   getRevision(organisationId: string, userToken?: string): Promise<number>;
   saveSnapshotOptimistic(params: {
@@ -401,6 +721,26 @@ export class SupabasePostgrestWorkspaceBackend implements WorkspaceRepositoryBac
       role: row.role,
       status: row.status,
     };
+  }
+
+  async listMemberships(userId: string, userToken?: string): Promise<OrganisationMembership[]> {
+    const url = `${this.config.url}/rest/v1/organisation_memberships?user_id=eq.${encodeURIComponent(userId)}&status=eq.active&select=user_id,organisation_id,role,status,organisations(name)`;
+    const res = await this.fetchImpl(url, { headers: this.headers(userToken) });
+    if (!res.ok) return [];
+    const rows = (await res.json()) as {
+      user_id: string;
+      organisation_id: string;
+      role: ServerUserRole;
+      status: 'active' | 'invited' | 'revoked';
+      organisations?: { name?: string } | null;
+    }[];
+    return rows.map((row) => ({
+      userId: row.user_id,
+      organisationId: row.organisation_id,
+      role: row.role,
+      status: row.status,
+      organisationName: row.organisations?.name || row.organisation_id,
+    }));
   }
 
   async getSnapshot(organisationId: string, userToken?: string): Promise<WorkspaceSnapshotRecord | null> {
@@ -642,6 +982,12 @@ export class InMemoryTestWorkspaceBackend implements WorkspaceRepositoryBackend 
   async getMembership(userId: string, organisationId: string): Promise<OrganisationMembership | null> {
     const m = this.memberships.get(`${userId}::${organisationId}`);
     return m && m.status === 'active' ? m : null;
+  }
+
+  async listMemberships(userId: string): Promise<OrganisationMembership[]> {
+    return Array.from(this.memberships.values()).filter(
+      (m) => m.userId === userId && m.status === 'active'
+    );
   }
 
   async getSnapshot(organisationId: string): Promise<WorkspaceSnapshotRecord | null> {

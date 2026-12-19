@@ -213,7 +213,8 @@ export const StatisticalAnalysisPage: React.FC = () => {
       activeMethodology,
       eligibilityMap,
       activeQuality,
-      state.representativenessReviews[activeSurvey.id]
+      state.representativenessReviews[activeSurvey.id],
+      state.baggageMeasurements
     );
   }, [
     activeSurvey,
@@ -223,6 +224,7 @@ export const StatisticalAnalysisPage: React.FC = () => {
     eligibilityMap,
     activeQuality,
     state.representativenessReviews,
+    state.baggageMeasurements,
   ]);
 
   // Cohort-isolated route comparisons (surveys NEVER pooled together)
@@ -728,6 +730,117 @@ export const StatisticalAnalysisPage: React.FC = () => {
               )}
             </section>
           </div>
+
+          {/* EASA GM2 Relative Accuracy vs. Descriptive t-CI, Ratio & Baggage Sufficiency */}
+          {sufficiency && (
+            <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-semibold text-[#172B3A]">
+                    Regulatory Sample Sufficiency &amp; EASA GM2 Assessment
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#64748B]">
+                    Clearly separates general descriptive Student’s <em>t</em> confidence intervals from the EASA GM2 achieved relative accuracy formula used for regulatory sufficiency.
+                  </p>
+                </div>
+                <StatusLabel
+                  status={
+                    sufficiency.statisticalTargetReached && sufficiency.regulatoryMinimumReached
+                      ? 'Met'
+                      : 'In Progress'
+                  }
+                />
+              </div>
+
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+                  <div className="font-semibold text-[#10243A]">General Descriptive CI (t-based)</div>
+                  <div className="mt-1 font-mono text-sm font-bold text-[#2463A6] tabular-nums">
+                    {stats.confidenceInterval.lowerBound !== null &&
+                    stats.confidenceInterval.upperBound !== null
+                      ? `[${stats.confidenceInterval.lowerBound.toFixed(2)}, ${stats.confidenceInterval.upperBound.toFixed(2)}] kg`
+                      : 'N/A'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#64748B]">
+                    Rel. margin: ±
+                    {stats.confidenceInterval.relativeMarginOfErrorPct !== null
+                      ? `${stats.confidenceInterval.relativeMarginOfErrorPct.toFixed(2)}%`
+                      : 'N/A'}{' '}
+                    ({confidenceLevel}% CI, descriptive only)
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-[#2463A6]/40 bg-[#EAF2FA]/40 p-3.5">
+                  <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
+                    <span>EASA GM2 Relative Accuracy</span>
+                    <StatusLabel
+                      status={sufficiency.easaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met'}
+                    />
+                  </div>
+                  <div className="mt-1 font-mono text-sm font-bold text-[#10243A] tabular-nums">
+                    er ={' '}
+                    {sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+                      ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#475569]">
+                    Formula: (1.96 × s × 100) / (√n × mean) · Limit ≤
+                    {sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+                  <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
+                    <span>All-Adult Ratio (AMC2/GM3)</span>
+                    <StatusLabel
+                      status={
+                        sufficiency.allAdultRatioAssessment.eligibleForAllAdultUse
+                          ? 'Verified'
+                          : 'Review Required'
+                      }
+                    />
+                  </div>
+                  <div className="mt-1 font-mono text-sm font-bold text-[#172B3A]">
+                    {sufficiency.allAdultRatioAssessment.ratioLabel}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#64748B]">
+                    {sufficiency.allAdultRatioAssessment.regulatoryRef} · 84% rule:{' '}
+                    {sufficiency.allAdultRatioAssessment.rule84Applied ? 'Applied' : 'Not applied'}
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+                  <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
+                    <span>Checked-Baggage Sufficiency</span>
+                    <StatusLabel
+                      status={
+                        sufficiency.baggageSufficiency?.overallMet ? 'Met' : 'In Progress'
+                      }
+                    />
+                  </div>
+                  <div className="mt-1 font-mono text-sm font-bold text-[#172B3A] tabular-nums">
+                    {sufficiency.baggageSufficiency
+                      ? `${sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / ${sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs`
+                      : 'N/A'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#64748B]">
+                    GM2 er:{' '}
+                    {sufficiency.baggageSufficiency?.achievedRelativeAccuracyPct !== null &&
+                    sufficiency.baggageSufficiency?.achievedRelativeAccuracyPct !== undefined
+                      ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}{' '}
+                    (limit ≤
+                    {sufficiency.baggageSufficiency?.targetRelativeAccuracyPct.toFixed(2) ?? '1.00'}%)
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                <strong>Unadjusted Flight-Cluster Limitation:</strong>{' '}
+                {sufficiency.unadjustedClusterLimitation}
+              </div>
+            </section>
+          )}
 
           {/* Category-Specific Breakdown Table (Part 3D) */}
           <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">

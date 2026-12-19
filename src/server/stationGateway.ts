@@ -719,6 +719,68 @@ export class StationGatewayStore {
     return this.events.filter((e) => e.seq > safeSince);
   }
 
+  getStationOrganisationId(stationId: string): string | null {
+    const reg = this.registeredStations.get(stationId);
+    const orgId = reg && typeof reg.organisationId === 'string' ? reg.organisationId.trim() : '';
+    return orgId || null;
+  }
+
+  /**
+   * Restores a previously persisted telemetry event after server restart without
+   * re-emitting subscriber callbacks (prevents duplicate write amplification).
+   */
+  restorePersistedEvent(record: {
+    seq: number;
+    kind: GatewayEventKind;
+    stationId: string;
+    organisationId?: string | null;
+    idempotencyKey?: string | null;
+    payload: Record<string, unknown>;
+    receivedAt: string;
+  }): boolean {
+    if (record.idempotencyKey && this.idempotencyKeys.has(record.idempotencyKey)) {
+      return false;
+    }
+    const alreadyExists = this.events.some(
+      (e) =>
+        e.seq === record.seq &&
+        e.stationId === record.stationId &&
+        e.kind === record.kind
+    );
+    if (alreadyExists) {
+      return false;
+    }
+
+    if (record.idempotencyKey) {
+      this.rememberIdempotencyKey(record.idempotencyKey);
+    }
+    if (record.kind === 'register') {
+      this.registeredStations.set(record.stationId, {
+        ...record.payload,
+        stationId: record.stationId,
+        ...(record.organisationId ? { organisationId: record.organisationId } : {}),
+      });
+    }
+    if (record.seq > this.seq) {
+      this.seq = record.seq;
+    }
+    this.events.push({
+      seq: record.seq,
+      kind: record.kind,
+      receivedAt: record.receivedAt,
+      stationId: record.stationId,
+      source: 'inbound_hardware',
+      payload: {
+        ...record.payload,
+        ...(record.organisationId ? { organisationId: record.organisationId } : {}),
+      },
+    });
+    if (this.events.length > MAX_EVENT_BUFFER) {
+      this.events.splice(0, this.events.length - MAX_EVENT_BUFFER);
+    }
+    return true;
+  }
+
   setLastProbe(probe: UpstreamProbeResult): void {
     this.lastProbe = probe;
   }
@@ -762,8 +824,10 @@ export class StationGatewayStore {
     if (!stationId || !/^[A-Za-z0-9._:-]+$/.test(stationId)) {
       return { httpStatus: 422, body: { error: 'Valid stationId is required.' } };
     }
+    const orgId = clampString(clean.organisationId, 120);
     const record: Record<string, unknown> = {
       stationId,
+      ...(orgId ? { organisationId: orgId } : {}),
       airport: clampString(clean.airport, 8).toUpperCase() || undefined,
       boardingGate: clampString(clean.boardingGate, 16) || undefined,
       deviceId: clampString(clean.deviceId, 80) || undefined,
@@ -793,8 +857,10 @@ export class StationGatewayStore {
       return { httpStatus: 422, body: { error: 'Valid stationId is required.' } };
     }
     const zeroOffset = Number(clean.zeroOffsetKg);
+    const orgId = clampString(clean.organisationId, 120) || this.getStationOrganisationId(stationId) || undefined;
     const payload: Record<string, unknown> = {
       stationId,
+      ...(orgId ? { organisationId: orgId } : {}),
       operationalStatus: clampString(clean.operationalStatus, 40) || 'WAITING FOR PASSENGER',
       sensorConnected: clean.sensorConnected !== false,
       scannerConnected: clean.scannerConnected !== false,
@@ -824,8 +890,10 @@ export class StationGatewayStore {
     }
     const zeroOffset = Number(clean.zeroOffsetKg);
     const pendingQueueCount = Number(clean.pendingQueueCount);
+    const orgId = clampString(clean.organisationId, 120) || this.getStationOrganisationId(stationId) || undefined;
     const payload: Record<string, unknown> = {
       stationId,
+      ...(orgId ? { organisationId: orgId } : {}),
       loadCellOk: clean.loadCellOk !== false,
       scannerOk: clean.scannerOk !== false,
       zeroOffsetKg: Number.isFinite(zeroOffset) ? zeroOffset : undefined,

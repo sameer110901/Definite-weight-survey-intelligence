@@ -344,13 +344,21 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
     `${stats.n.toLocaleString()} observations (${eligibilityBasis === 'survey' ? 'survey-eligible' : 'descriptive-eligible'})`
   );
   addKeyValueRow(
-    `Observed Mean (${confidenceLevel}% CI):`,
+    `Descriptive Mean (${confidenceLevel}% Student's t CI):`,
     stats.n > 0 && stats.mean !== null
       ? stats.confidenceInterval.lowerBound !== null &&
         stats.confidenceInterval.upperBound !== null
-        ? `${stats.mean.toFixed(2)} kg (${confidenceLevel}% CI: ${stats.confidenceInterval.lowerBound.toFixed(2)} to ${stats.confidenceInterval.upperBound.toFixed(2)} kg)`
+        ? `${stats.mean.toFixed(2)} kg (${confidenceLevel}% CI: ${stats.confidenceInterval.lowerBound.toFixed(2)} to ${stats.confidenceInterval.upperBound.toFixed(2)} kg, rel. margin ±${stats.confidenceInterval.relativeMarginOfErrorPct?.toFixed(2) ?? 'N/A'}%)`
         : `${stats.mean.toFixed(2)} kg (${confidenceLevel}% CI: N/A - single observation)`
       : 'N/A'
+  );
+  addKeyValueRow(
+    'EASA GM2 Achieved Relative Accuracy:',
+    `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs <=${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% [${sufficiency.easaRelativeAccuracy.formula}] (${sufficiency.easaRelativeAccuracy.thresholdMet ? 'Threshold met' : 'Not yet met'})`
+  );
+  addKeyValueRow(
+    'Flight-Cluster Limitation:',
+    'Unadjusted (independent-observation approximation; intra-flight correlation not adjusted)'
   );
   addKeyValueRow(
     'Sample Sufficiency Status:',
@@ -441,6 +449,16 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
         `Male: ${samplingCalc.maleStatisticalSample.toLocaleString()} (actual ${sufficiency.categorySufficiency.male?.actual ?? 0}) | Female: ${samplingCalc.femaleStatisticalSample.toLocaleString()} (actual ${sufficiency.categorySufficiency.female?.actual ?? 0})`
       );
     }
+  }
+  addKeyValueRow(
+    'All-Adult Ratio Assessment:',
+    `${sufficiency.allAdultRatioAssessment.modeLabel} (${sufficiency.allAdultRatioAssessment.regulatoryRef}) — ${sufficiency.allAdultRatioAssessment.statusLabel}`
+  );
+  if (sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey') {
+    addKeyValueRow(
+      'Checked-Baggage Sufficiency:',
+      `${sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / ${sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs (GM2 er ${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs <=${sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%)`
+    );
   }
   addKeyValueRow('Primary Measurement Method:', survey.primaryMethod);
   addParagraph(

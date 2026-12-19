@@ -1,6 +1,7 @@
 import type {
   AnalysisPopulation,
   BaggageMeasurement,
+  CalibrationRecord,
   DataQualityIssue,
   Direction,
   IssueOverrideRecord,
@@ -114,6 +115,7 @@ export function evaluateSurveyMeasurementEligibilities(
   params: {
     survey?: Survey;
     devices: MeasurementDevice[];
+    calibrationRecords?: CalibrationRecord[];
     thresholds: QualityThresholds;
     issueOverrides?: Record<string, IssueOverrideRecord>;
     issues?: DataQualityIssue[];
@@ -131,6 +133,7 @@ export function evaluateSurveyMeasurementEligibilities(
   return buildEligibilityMap(measurements, {
     survey: params.survey,
     devicesByDeviceId,
+    calibrationRecords: params.calibrationRecords,
     thresholds: params.thresholds,
     issueOverrides: params.issueOverrides,
     issuesByMeasurementId,

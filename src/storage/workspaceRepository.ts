@@ -47,10 +47,32 @@ export interface WorkspaceMigrationResponse {
   message: string;
 }
 
+export interface AuthUserSummary {
+  id: string;
+  email: string | null;
+}
+
+export interface AuthOrganisationMembership {
+  userId: string;
+  organisationId: string;
+  organisationName?: string;
+  role: 'Administrator' | 'Survey Manager' | 'Data Collector' | 'Data Analyst' | 'Reviewer';
+  status: 'active' | 'invited' | 'revoked';
+}
+
+export interface AuthSessionResponse {
+  configured: boolean;
+  authenticated: boolean;
+  user: AuthUserSummary | null;
+  organisations: AuthOrganisationMembership[];
+  error?: string;
+}
+
 export interface WorkspaceRepositoryOptions {
   mode: 'demo' | 'production';
   organisationId?: string | null;
-  accessToken?: string | null; // Held strictly in memory; never persisted to localStorage
+  accessToken?: string | null; // Optional in-memory token for API/tests; browser uses HttpOnly cookies
+  useCookieSession?: boolean;
   localStorageKey?: string;
 }
 
@@ -59,10 +81,12 @@ const DEFAULT_LOCAL_KEY = 'definite_weight_workspace_v2';
 /**
  * Browser-side repository adapter decoupling UI state from persistence backend.
  * Demo mode uses local browser storage; Production mode calls the Express /api/workspace
- * endpoints and NEVER silently falls back to demo seed data on error or unauthenticated state.
+ * endpoints using HttpOnly session cookies (never localStorage tokens) and NEVER silently
+ * falls back to demo seed data on error or unauthenticated state.
  */
 export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
   const localKey = options.localStorageKey || DEFAULT_LOCAL_KEY;
+  const hasAuthCredential = () => Boolean(options.accessToken || options.useCookieSession);
 
   function authHeaders(): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -73,6 +97,93 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
   }
 
   return {
+    async getAuthSession(): Promise<AuthSessionResponse> {
+      try {
+        const res = await fetch('/api/auth/session', {
+          cache: 'no-store',
+          credentials: 'include',
+        });
+        if (!res.ok) {
+          return { configured: false, authenticated: false, user: null, organisations: [] };
+        }
+        return (await res.json()) as AuthSessionResponse;
+      } catch {
+        return {
+          configured: false,
+          authenticated: false,
+          user: null,
+          organisations: [],
+          error: 'Unable to reach server authentication endpoint.',
+        };
+      }
+    },
+
+    async signIn(email: string, password: string): Promise<AuthSessionResponse> {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify({ email, password }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          authenticated?: boolean;
+          user?: AuthUserSummary | null;
+          organisations?: AuthOrganisationMembership[];
+          error?: string;
+        };
+        if (!res.ok) {
+          return {
+            configured: res.status !== 503,
+            authenticated: false,
+            user: null,
+            organisations: [],
+            error: json.error || `Sign-in failed (HTTP ${res.status}).`,
+          };
+        }
+        return {
+          configured: true,
+          authenticated: Boolean(json.authenticated),
+          user: json.user ?? null,
+          organisations: json.organisations ?? [],
+        };
+      } catch {
+        return {
+          configured: true,
+          authenticated: false,
+          user: null,
+          organisations: [],
+          error: 'Network error while signing in.',
+        };
+      }
+    },
+
+    async signOut(): Promise<boolean> {
+      try {
+        const res = await fetch('/api/auth/logout', {
+          method: 'POST',
+          credentials: 'include',
+        });
+        return res.ok;
+      } catch {
+        return false;
+      }
+    },
+
+    async listOrganisations(): Promise<AuthOrganisationMembership[]> {
+      try {
+        const res = await fetch('/api/organisations', {
+          headers: authHeaders(),
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (!res.ok) return [];
+        const json = (await res.json()) as { organisations?: AuthOrganisationMembership[] };
+        return json.organisations || [];
+      } catch {
+        return [];
+      }
+    },
     async getStorageStatus(): Promise<StorageStatusInfo> {
       try {
         const res = await fetch('/api/storage/status', { cache: 'no-store' });
@@ -97,12 +208,12 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         return {
           mode: 'production',
           syncState: json.supabaseConfigured
-            ? options.accessToken
+            ? hasAuthCredential()
               ? 'connected'
               : 'error'
             : 'error',
           backendConfigured: Boolean(json.supabaseConfigured),
-          authenticated: Boolean(options.accessToken),
+          authenticated: hasAuthCredential(),
           organisationId: options.organisationId || null,
           revision: null,
           lastSavedAt: null,
@@ -113,7 +224,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
           mode: options.mode,
           syncState: options.mode === 'demo' ? 'demo_local' : 'offline',
           backendConfigured: false,
-          authenticated: Boolean(options.accessToken),
+          authenticated: hasAuthCredential(),
           organisationId: options.organisationId || null,
           revision: null,
           lastSavedAt: null,
@@ -165,7 +276,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       }
 
       // Production mode: NEVER silently fall back to demo/local seed data
-      if (!options.organisationId || !options.accessToken) {
+      if (!options.organisationId || !hasAuthCredential()) {
         return {
           ok: false,
           state: null,
@@ -180,7 +291,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       try {
         const res = await fetch(
           `/api/workspace?organisationId=${encodeURIComponent(options.organisationId)}`,
-          { headers: authHeaders(), cache: 'no-store' }
+          { headers: authHeaders(), credentials: 'include', cache: 'no-store' }
         );
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { error?: string };
@@ -252,7 +363,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         }
       }
 
-      if (!options.organisationId || !options.accessToken) {
+      if (!options.organisationId || !hasAuthCredential()) {
         return {
           ok: false,
           revision: expectedRevision,
@@ -265,6 +376,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         const res = await fetch('/api/workspace', {
           method: 'PUT',
           headers: authHeaders(),
+          credentials: 'include',
           body: JSON.stringify({
             organisationId: options.organisationId,
             expectedRevision,
@@ -315,13 +427,13 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       if (options.mode === 'demo') {
         return { ok: true, revision: null, error: null };
       }
-      if (!options.organisationId || !options.accessToken) {
+      if (!options.organisationId || !hasAuthCredential()) {
         return { ok: false, revision: null, error: 'Authentication required.' };
       }
       try {
         const res = await fetch(
           `/api/workspace/revision?organisationId=${encodeURIComponent(options.organisationId)}`,
-          { headers: authHeaders(), cache: 'no-store' }
+          { headers: authHeaders(), credentials: 'include', cache: 'no-store' }
         );
         if (!res.ok) {
           return { ok: false, revision: null, error: `HTTP ${res.status}` };
@@ -351,7 +463,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       sourceSchemaVersion: number;
       allowOverwriteExisting?: boolean;
     }): Promise<WorkspaceMigrationResponse> {
-      if (options.mode !== 'production' || !options.organisationId || !options.accessToken) {
+      if (options.mode !== 'production' || !options.organisationId || !hasAuthCredential()) {
         return {
           ok: false,
           status: 'error',
@@ -365,6 +477,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         const res = await fetch('/api/workspace/migrate', {
           method: 'POST',
           headers: authHeaders(),
+          credentials: 'include',
           body: JSON.stringify({
             organisationId: options.organisationId,
             sourceSchemaVersion: params.sourceSchemaVersion,

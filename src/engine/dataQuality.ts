@@ -13,6 +13,10 @@ import type {
   Survey,
 } from '../types/domain';
 import { classifyWeighingUnit, RECOGNISABLE_PASSENGER_CATEGORIES } from './eligibility';
+import {
+  evaluateDeviceRegulatoryCompliance,
+  isPassengerWeighingDevice,
+} from './equipmentCompliance';
 
 function countDecimalPlaces(num: number): number {
   if (!Number.isFinite(num)) return 0;
@@ -546,6 +550,39 @@ export function evaluateSurveyDataQuality(
           reviewStatus: ov.status,
           overrideRecord: ov.record,
         });
+      }
+
+      if (isPassengerWeighingDevice(device) && Number.isFinite(m.measuredMassKg) && m.measuredMassKg > 0) {
+        const calRecsForEq = calByDevice.get(device.deviceId) || [];
+        const eqRes = evaluateDeviceRegulatoryCompliance(device, calRecsForEq, {
+          referenceDate: m.date || undefined,
+          referenceLoadKg: m.measuredMassKg,
+          thresholds,
+        });
+        const nonCalFailures = eqRes.checks.filter(
+          (c) =>
+            !c.passed &&
+            c.severity === 'equipment_compliance' &&
+            c.criterion !== 'Calibration Validity'
+        );
+        if (nonCalFailures.length > 0) {
+          calibrationIssueRecordCount++;
+          const id = `ISS-CAL-EQ-${m.id}`;
+          const ov = getOverride(id);
+          issues.push({
+            id,
+            surveyId: survey.id,
+            measurementId: m.id,
+            recordType: 'Passenger',
+            category: 'Calibration Check',
+            severity: 'Critical',
+            description: `Equipment compliance failure on ${device.deviceId} at ${m.measuredMassKg.toFixed(1)} kg load (AMC2 CAT.POL.MAB.100(e)): ${nonCalFailures.map((c) => c.detail).join(' ')}`,
+            recommendedAction:
+              'Exclude raw reading from regulatory sample or verify compliant scale certificate/specifications. Raw measurement is preserved for audit.',
+            reviewStatus: ov.status,
+            overrideRecord: ov.record,
+          });
+        }
       }
 
       const calRecs = calByDevice.get(device.deviceId) || [];

@@ -221,7 +221,8 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
     methodologySnapshot,
     eligibilityMap,
     quality,
-    representativenessReviews
+    representativenessReviews,
+    surveyBags
   );
 
   // Cohort-isolated route comparison (only cohorts matching the active survey or selected route without pooling)
@@ -295,8 +296,20 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
     `Calculation mode: ${calculationModeLabel} · Regulatory edition: ${methodologySnapshot.regulatoryEdition || EASA_REGULATORY_CONSTANTS.regulatoryEdition}.`
   );
   limitations.push(
-    `Statistical assumptions: Confidence intervals (${effectiveConfidence}% Student's t, unadjusted SE = SD / √n) assume independent passenger sampling; no cluster-adjusted confidence interval has been computed.`
+    `General descriptive confidence interval (${effectiveConfidence}% Student's t, unadjusted SE = SD / √n): assumes independent passenger sampling; kept strictly separate from regulatory threshold decisions.`
   );
+  limitations.push(
+    `EASA GM2 achieved relative accuracy (${sufficiency.easaRelativeAccuracy.formula}): ${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% threshold (${sufficiency.easaRelativeAccuracy.thresholdMet ? 'met' : 'not met'}).`
+  );
+  limitations.push(sufficiency.unadjustedClusterLimitation);
+  limitations.push(
+    `All-adult ratio assessment (${sufficiency.allAdultRatioAssessment.regulatoryRef}): ${sufficiency.allAdultRatioAssessment.modeLabel} — ${sufficiency.allAdultRatioAssessment.statusLabel}.`
+  );
+  if (sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey') {
+    limitations.push(
+      `Checked-baggage sufficiency: ${sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / ${sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pieces; GM2 er = ${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%.`
+    );
+  }
   limitations.push(
     `Sampling probabilities: ${samplingProbabilityDisclosure.disclosureNote}`
   );

@@ -108,6 +108,67 @@ export interface SamplingProbabilityDisclosure {
   disclosureNote: string;
 }
 
+export type AllAdultRatioMode =
+  | 'normal_80_20'
+  | 'holiday_50_50'
+  | 'alternative_custom';
+
+export interface AllAdultRatioConfig {
+  mode: AllAdultRatioMode;
+  customMaleSharePct?: number;
+  customFemaleSharePct?: number;
+  representativeFlightCount?: number;
+  observed84thPercentileMalePct?: number;
+  evidenceSourceRef?: string;
+  justificationNote?: string;
+}
+
+export interface AllAdultRatioAssessment {
+  mode: AllAdultRatioMode;
+  modeLabel: string;
+  regulatoryRef: string;
+  appliedMaleSharePct: number;
+  appliedFemaleSharePct: number;
+  ratioLabel: string;
+  rule84Applied: boolean;
+  rule84Required: boolean;
+  representativeFlightCount: number;
+  minRequiredFlightsForAlternative: number;
+  flightCountRequirementMet: boolean | null;
+  observed84thPercentileMalePct: number | null;
+  conservative84RequirementMet: boolean | null;
+  eligibleForAllAdultUse: boolean;
+  statusLabel: string;
+  assumptions: string[];
+  warnings: string[];
+}
+
+export interface EasaRelativeAccuracyResult {
+  formula: 'er = (1.96 × s × 100) / (√n × mean)';
+  zCritical: 1.96;
+  n: number;
+  mean: number | null;
+  stdDev: number | null;
+  achievedRelativeAccuracyPct: number | null;
+  targetRelativeAccuracyPct: number;
+  thresholdMet: boolean;
+  basisLabel: string;
+  clusterLimitationNote: string;
+}
+
+export interface BaggageSufficiencyResult {
+  actualPieces: number;
+  minimumRequiredPieces: number;
+  statisticalSamplePieces: number | null;
+  finalRequiredPieces: number;
+  achievedRelativeAccuracyPct: number | null;
+  targetRelativeAccuracyPct: number;
+  minimumMet: boolean;
+  accuracyTargetMet: boolean;
+  overallMet: boolean;
+  outstandingNote: string;
+}
+
 export interface EquipmentCriterionCheck {
   criterion: 'Capacity' | 'Resolution' | 'Accuracy Specification' | 'Calibration Deviation' | 'Calibration Validity';
   required: string;
@@ -453,6 +514,7 @@ export interface SamplingPlan {
   updatedAt: string;
   calculationMode?: CalculationMode;
   aPrioriProvenance?: APrioriEstimateProvenance;
+  allAdultRatioConfig?: AllAdultRatioConfig;
 }
 
 export interface QualityThresholds {
@@ -568,6 +630,7 @@ export interface MeasurementEligibilityResult {
   explanation: string;
   hasReviewerOverride: boolean;
   overrideRecords: IssueOverrideRecord[];
+  equipmentCompliance?: EquipmentComplianceResult;
 }
 
 export interface ConfidenceIntervalResult {

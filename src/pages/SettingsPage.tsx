@@ -31,6 +31,22 @@ export const SettingsPage: React.FC = () => {
     exportWorkspaceBackup,
     importWorkspaceBackup,
     resetDemoWorkspace,
+    storageMode,
+    supabaseConfigured,
+    authUser,
+    authOrganisations,
+    selectedOrganisationId,
+    cloudSyncState,
+    cloudRevision,
+    cloudLastSavedAt,
+    cloudError,
+    conflictMessage,
+    signIn,
+    signOut,
+    selectOrganisation,
+    reloadCloudWorkspace,
+    saveCloudWorkspace,
+    migrateLocalWorkspaceToCloud,
   } = useAppStore();
 
   const [orgDraft, setOrgDraft] = useState(state.organisation);
@@ -47,7 +63,24 @@ export const SettingsPage: React.FC = () => {
   } | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [localWorkspaces, setLocalWorkspaces] = useState<DetectedLocalWorkspace[]>([]);
-  const [targetOrgId, setTargetOrgId] = useState(state.organisation.iataCode ? `org-${state.organisation.iataCode.toLowerCase()}` : '');
+  const [targetOrgId, setTargetOrgId] = useState(
+    selectedOrganisationId ||
+      (state.organisation.iataCode ? `org-${state.organisation.iataCode.toLowerCase()}` : '')
+  );
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authMessage, setAuthMessage] = useState('');
+  const [showMigrateConfirm, setShowMigrateConfirm] = useState(false);
+  const [allowOverwriteMigration, setAllowOverwriteMigration] = useState(false);
+  const [migrating, setMigrating] = useState(false);
+  const [migrationResultMsg, setMigrationResultMsg] = useState('');
+
+  useEffect(() => {
+    if (selectedOrganisationId) {
+      setTargetOrgId(selectedOrganisationId);
+    }
+  }, [selectedOrganisationId]);
 
   const refreshStorageAndLocal = () => {
     setStorageLoading(true);
@@ -583,7 +616,190 @@ export const SettingsPage: React.FC = () => {
           )}
         </div>
 
-        {/* Cloud Migration Action (Strictly Gated) */}
+        {/* Authentication & Organisation Selection */}
+        <div className="mt-4 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-semibold text-[#172B3A]">
+                Cloud Authentication &amp; Organisation Workspace
+              </div>
+              <p className="text-[11px] text-[#64748B]">
+                Sessions use HttpOnly server cookies (access tokens are never stored in browser localStorage).
+              </p>
+            </div>
+            <span className="text-[11px] font-semibold text-[#10243A]">
+              Mode: {storageMode === 'production' ? 'Cloud Connected' : 'Demo (Local)'} · Sync:{' '}
+              {cloudSyncState}
+              {storageMode === 'production' ? ` · Rev ${cloudRevision}` : ''}
+            </span>
+          </div>
+
+          {conflictMessage && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>{conflictMessage}</span>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await reloadCloudWorkspace();
+                  if (res.ok) showNotice('Reloaded latest cloud workspace revision.');
+                }}
+                className="rounded border border-red-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-red-900 hover:bg-red-100"
+              >
+                Reload Latest Revision
+              </button>
+            </div>
+          )}
+
+          {cloudError && !conflictMessage && (
+            <div className="mt-2.5 rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+              {cloudError}
+            </div>
+          )}
+
+          {!authUser ? (
+            <form
+              className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setAuthBusy(true);
+                setAuthMessage('');
+                const res = await signIn(authEmail, authPassword);
+                setAuthBusy(false);
+                if (res.ok) {
+                  setAuthPassword('');
+                  showNotice('Signed in to cloud workspace.');
+                } else {
+                  setAuthMessage(res.error || 'Sign-in failed.');
+                }
+              }}
+            >
+              <input
+                type="email"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="Work email"
+                disabled={!storageStatus?.supabaseConfigured && !supabaseConfigured}
+                className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-100"
+              />
+              <input
+                type="password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="Password"
+                disabled={!storageStatus?.supabaseConfigured && !supabaseConfigured}
+                className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs disabled:bg-slate-100"
+              />
+              <button
+                type="submit"
+                disabled={
+                  authBusy || (!storageStatus?.supabaseConfigured && !supabaseConfigured) || !authEmail || !authPassword
+                }
+                className="rounded bg-[#2463A6] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#10243A] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+              >
+                {authBusy
+                  ? 'Signing In…'
+                  : storageStatus?.supabaseConfigured || supabaseConfigured
+                  ? 'Sign In'
+                  : 'Sign In (Supabase Unconfigured)'}
+              </button>
+              {authMessage && (
+                <p className="sm:col-span-3 text-[11px] font-medium text-[#C74646]">{authMessage}</p>
+              )}
+            </form>
+          ) : (
+            <div className="mt-3 flex flex-wrap items-end justify-between gap-3">
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <div className="text-[11px] text-[#64748B]">Signed in as</div>
+                  <div className="text-xs font-semibold text-[#172B3A]">
+                    {authUser.email || authUser.id}
+                  </div>
+                </div>
+                <div>
+                  <label
+                    htmlFor="active-org-select"
+                    className="mb-1 block text-[11px] font-medium text-[#64748B]"
+                  >
+                    Authorised Organisation
+                  </label>
+                  {authOrganisations.length > 0 ? (
+                    <select
+                      id="active-org-select"
+                      value={selectedOrganisationId || ''}
+                      onChange={async (e) => {
+                        const res = await selectOrganisation(e.target.value);
+                        if (res.ok) {
+                          showNotice(`Loaded organisation workspace ${e.target.value}.`);
+                        } else if (res.error) {
+                          setImportError(res.error);
+                        }
+                      }}
+                      className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      {authOrganisations.map((m) => (
+                        <option key={m.organisationId} value={m.organisationId}>
+                          {m.organisationName || m.organisationId} ({m.role})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="rounded border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                      No active organisation membership assigned. Ask an Administrator to grant access.
+                    </div>
+                  )}
+                </div>
+                {cloudLastSavedAt && (
+                  <div className="text-[11px] text-[#64748B]">
+                    Last cloud sync: {new Date(cloudLastSavedAt).toLocaleTimeString()}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={authOrganisations.length === 0 || !selectedOrganisationId}
+                  onClick={async () => {
+                    const res = await saveCloudWorkspace();
+                    if (res.ok) showNotice('Saved workspace snapshot to cloud.');
+                  }}
+                  className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#172B3A] hover:bg-[#EAF2FA] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Save to Cloud
+                </button>
+                <button
+                  type="button"
+                  disabled={authOrganisations.length === 0 || !selectedOrganisationId}
+                  onClick={async () => {
+                    const res = await reloadCloudWorkspace();
+                    if (res.ok) showNotice('Reloaded latest cloud snapshot.');
+                  }}
+                  className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#172B3A] hover:bg-[#EAF2FA] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Reload
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setAuthMessage('');
+                    setMigrationResultMsg('');
+                    setAllowOverwriteMigration(false);
+                    setShowMigrateConfirm(false);
+                    await signOut();
+                    showNotice('Signed out. Returned to local Demo workspace.');
+                  }}
+                  className="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
+                >
+                  Sign Out
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Cloud Migration Action (Strictly Gated + Explicit Confirmation) */}
         <div className="mt-4 flex flex-wrap items-end justify-between gap-3 rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
           <div className="min-w-[220px] flex-1">
             <label
@@ -596,25 +812,113 @@ export const SettingsPage: React.FC = () => {
               id="migration-org-id"
               type="text"
               value={targetOrgId}
-              onChange={(e) => setTargetOrgId(e.target.value)}
+              onChange={(e) => {
+                setTargetOrgId(e.target.value);
+                setAllowOverwriteMigration(false);
+              }}
               placeholder="e.g. org-lh"
               className="w-full max-w-xs rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 font-mono text-xs"
             />
           </div>
           <button
             type="button"
-            disabled
-            title="Live cloud migration requires Supabase server configuration and an authenticated Bearer session."
-            className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-md bg-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-600"
+            disabled={!authUser || !targetOrgId.trim() || migrating}
+            onClick={() => {
+              setMigrationResultMsg('');
+              setAllowOverwriteMigration(false);
+              setShowMigrateConfirm(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md bg-[#2463A6] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#10243A] disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
           >
             <Upload className="h-3.5 w-3.5" />
             <span>
-              {storageStatus?.supabaseConfigured
-                ? 'Migrate to Cloud (Sign-In Required)'
-                : 'Migrate to Cloud (Unavailable in Demo Mode)'}
+              {!authUser
+                ? storageStatus?.supabaseConfigured || supabaseConfigured
+                  ? 'Migrate to Cloud (Sign-In Required)'
+                  : 'Migrate to Cloud (Unavailable in Demo Mode)'
+                : 'Migrate Local Workspace to Cloud'}
             </span>
           </button>
         </div>
+
+        {migrationResultMsg && (
+          <div className="mt-2.5 rounded border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-[#10243A]">
+            {migrationResultMsg}
+          </div>
+        )}
+
+        {showMigrateConfirm && (
+          <div className="mt-3 rounded-md border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+              <div className="space-y-2">
+                <p className="font-semibold">
+                  Confirm explicit migration of current local workspace to organisation{' '}
+                  <span className="font-mono">{targetOrgId.trim()}</span>
+                </p>
+                {selectedOrganisationId && targetOrgId.trim() !== selectedOrganisationId && (
+                  <p className="rounded border border-amber-400 bg-amber-100 px-2.5 py-1.5 text-[11px] font-medium text-amber-950">
+                    Target organisation (<span className="font-mono">{targetOrgId.trim()}</span>) differs from your currently selected organisation (<span className="font-mono">{selectedOrganisationId}</span>). Server verification requires active Administrator or Survey Manager access on the target organisation.
+                  </p>
+                )}
+                <p className="text-[11px]">
+                  This uploads a snapshot of {state.surveys.length} survey(s),{' '}
+                  {state.passengerMeasurements.length} passenger measurement(s), and{' '}
+                  {state.devices.length} device(s) using idempotent SHA-256 verification. Local
+                  browser storage will NOT be deleted automatically.
+                </p>
+                <label className="flex items-center gap-2 text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={allowOverwriteMigration}
+                    onChange={(e) => setAllowOverwriteMigration(e.target.checked)}
+                  />
+                  <span>
+                    Allow overwriting an existing non-empty cloud workspace for {targetOrgId.trim()} (only
+                    if explicitly intended)
+                  </span>
+                </label>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={migrating}
+                    onClick={async () => {
+                      setMigrating(true);
+                      const res = await migrateLocalWorkspaceToCloud({
+                        organisationId: targetOrgId.trim(),
+                        payload: state,
+                        sourceSchemaVersion: state.schemaVersion || 2,
+                        allowOverwriteExisting: allowOverwriteMigration,
+                      });
+                      setMigrating(false);
+                      setShowMigrateConfirm(false);
+                      setAllowOverwriteMigration(false);
+                      setMigrationResultMsg(res.message);
+                      if (res.ok) {
+                        showNotice(`Migration ${res.status}: revision ${res.revision}.`);
+                      } else {
+                        setImportError(res.message);
+                      }
+                    }}
+                    className="rounded bg-[#2463A6] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#10243A] disabled:opacity-60"
+                  >
+                    {migrating ? 'Migrating…' : 'Confirm & Migrate'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowMigrateConfirm(false);
+                      setAllowOverwriteMigration(false);
+                    }}
+                    className="rounded border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         <p className="mt-3 text-[11px] leading-relaxed text-[#64748B]">
           <strong>Optimistic Locking &amp; Offline Policy:</strong> Concurrent cloud writes are protected by revision checks (<code className="font-mono">HTTP 409</code> on conflict) and idempotent SHA-256 migration tracking. Unsynchronised offline edits stay local and are never labelled saved to cloud. Local browser storage is never deleted automatically.
