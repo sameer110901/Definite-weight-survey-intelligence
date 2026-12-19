@@ -1,4 +1,6 @@
 import type {
+  AircraftApplicabilityResult,
+  AircraftCategory,
   CalculationMode,
   MeasurementEligibilityResult,
   MethodologyConfig,
@@ -205,6 +207,103 @@ export function calculateRegulatoryMinimum(
     minimum: minVal,
     formulaText: `Aircraft seating capacity (${safeSeats}) < ${seatThreshold} seats -> ${smallMultiplier} × ${safeSeats} = ${minVal.toLocaleString()} passengers (${labelPrefix}).`,
   };
+}
+
+/**
+ * Evaluates EASA CAT.POL.MAB.100(e) aeroplane seat applicability rules separately from
+ * the passenger sample-size floor (40-seat threshold / 50× seats).
+ * - 1–5 seats: separate male/female + 16 kg increment
+ * - 6–9 seats: separate male/female + 8 kg increment
+ * - 10–19 seats: separate male/female + 4 kg increment
+ * - 20–29 seats: revised separate male/female averages (no increment; all-adult option N/A)
+ * - 30+ seats: revised separate male/female averages OR all-adult revised average allowed
+ * - Non-aeroplane categories require independent regulatory source validation.
+ */
+export function evaluateAircraftSeatApplicability(
+  seatingCapacity: number,
+  aircraftCategory: AircraftCategory = 'aeroplane'
+): AircraftApplicabilityResult {
+  const seats = Number.isFinite(seatingCapacity) && seatingCapacity >= 1 ? Math.round(seatingCapacity) : 1;
+
+  if (aircraftCategory !== 'aeroplane') {
+    return {
+      aircraftCategory,
+      seatingCapacity: seats,
+      applicableRuleSet: 'requires_source_validation',
+      separateMaleFemaleRevisedAllowed: false,
+      allAdultRevisedAllowed: false,
+      smallAeroplaneIncrementKg: 0,
+      smallAeroplaneBandLabel: `Non-aeroplane (${aircraftCategory}) — aeroplane seat rules not applied`,
+      passengerSampleFloor: null,
+      passengerSampleFloorRule:
+        'Aeroplane 40-seat / 50× seating-capacity rules are NOT applied automatically to helicopters or other aircraft categories; verify against applicable regulatory source.',
+      notes: [
+        `Aircraft category '${aircraftCategory}' requires source validation before applying CAT.POL.MAB.100(e) aeroplane standard-mass provisions.`,
+      ],
+    };
+  }
+
+  let smallAeroplaneIncrementKg = 0;
+  let smallAeroplaneBandLabel = '20+ seats — no small-aeroplane mass increment';
+  if (seats <= 5) {
+    smallAeroplaneIncrementKg = 16;
+    smallAeroplaneBandLabel = '1–5 seats (+16 kg increment on separate averages)';
+  } else if (seats <= 9) {
+    smallAeroplaneIncrementKg = 8;
+    smallAeroplaneBandLabel = '6–9 seats (+8 kg increment on separate averages)';
+  } else if (seats <= 19) {
+    smallAeroplaneIncrementKg = 4;
+    smallAeroplaneBandLabel = '10–19 seats (+4 kg increment on separate averages)';
+  }
+
+  const allAdultRevisedAllowed = seats >= 30;
+  const passengerSampleFloor =
+    seats >= EASA_REGULATORY_CONSTANTS.largeAircraftSeatThreshold
+      ? EASA_REGULATORY_CONSTANTS.largeAircraftMinSample
+      : seats * EASA_REGULATORY_CONSTANTS.smallAircraftSeatMultiplier;
+  const passengerSampleFloorRule =
+    seats >= EASA_REGULATORY_CONSTANTS.largeAircraftSeatThreshold
+      ? `≥ 40 seats → minimum ${EASA_REGULATORY_CONSTANTS.largeAircraftMinSample.toLocaleString()} passenger observations`
+      : `< 40 seats → minimum 50 × ${seats} = ${passengerSampleFloor.toLocaleString()} passenger observations`;
+
+  const notes: string[] = [
+    'Aircraft-seat applicability thresholds (1–5 / 6–9 / 10–19 / 20 / 30 seats) are distinct from the passenger sample-size floor (40 seats / 50× seating capacity).',
+  ];
+  if (seats < 20) {
+    notes.push(
+      `Aeroplane with ${seats} seats (≤19): apply +${smallAeroplaneIncrementKg} kg increment to revised separate male/female average masses. All-adult revised average is not permitted.`
+    );
+  } else if (seats < 30) {
+    notes.push(
+      `Aeroplane with ${seats} seats (20–29): revised separate male/female averages permitted; all-adult revised average requires ≥30 seats.`
+    );
+  } else {
+    notes.push(
+      `Aeroplane with ${seats} seats (≥30): both revised separate male/female averages and the ratio-weighted all-adult revised average are permitted.`
+    );
+  }
+
+  return {
+    aircraftCategory,
+    seatingCapacity: seats,
+    applicableRuleSet: 'easa_aeroplane',
+    separateMaleFemaleRevisedAllowed: true,
+    allAdultRevisedAllowed,
+    smallAeroplaneIncrementKg,
+    smallAeroplaneBandLabel,
+    passengerSampleFloor,
+    passengerSampleFloorRule,
+    notes,
+  };
+}
+
+export function roundStandardPassengerMassKg(unroundedKg: number): number {
+  return Math.round(unroundedKg);
+}
+
+export function roundCheckedBaggageMassKg(unroundedKg: number): number {
+  // Standard baggage masses rounded to nearest whole kg while retaining unrounded precision in evidence
+  return Math.round(unroundedKg);
 }
 
 export function calculateStatisticalSampleSize(

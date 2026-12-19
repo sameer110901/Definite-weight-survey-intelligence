@@ -16,14 +16,15 @@ export async function fetchServerReadiness(): Promise<ServerReadinessReport> {
   return (await res.json()) as ServerReadinessReport;
 }
 
-export async function verifyServerEndpoints(): Promise<ServerReadinessReport> {
+export async function verifyServerEndpoints(organisationId?: string | null): Promise<ServerReadinessReport> {
   const res = await fetch('/api/stations/verify', {
     method: 'POST',
+    credentials: 'include',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
     },
-    body: '{}',
+    body: JSON.stringify(organisationId ? { organisationId } : {}),
     cache: 'no-store',
   });
   if (!res.ok) {
@@ -39,14 +40,20 @@ export async function verifyServerEndpoints(): Promise<ServerReadinessReport> {
   return (await res.json()) as ServerReadinessReport;
 }
 
-export async function fetchGatewayEvents(sinceSeq: number): Promise<{
+export async function fetchGatewayEvents(
+  sinceSeq: number,
+  organisationId?: string | null
+): Promise<{
   events: GatewayTelemetryEvent[];
   latestSeq: number;
   serverTime: string;
 }> {
   const safeSince = Number.isFinite(sinceSeq) && sinceSeq > 0 ? Math.floor(sinceSeq) : 0;
-  const res = await fetch(`/api/stations/events?since=${safeSince}`, {
+  const qs = new URLSearchParams({ since: String(safeSince) });
+  if (organisationId) qs.set('organisationId', organisationId);
+  const res = await fetch(`/api/stations/events?${qs.toString()}`, {
     method: 'GET',
+    credentials: 'include',
     headers: { Accept: 'application/json' },
     cache: 'no-store',
   });
@@ -60,14 +67,17 @@ export async function fetchGatewayEvents(sinceSeq: number): Promise<{
   };
 }
 
-export async function pullUpstreamStationTelemetry(): Promise<UpstreamPullResult> {
+export async function pullUpstreamStationTelemetry(
+  organisationId?: string | null
+): Promise<UpstreamPullResult> {
   const res = await fetch('/api/stations/pull-upstream', {
     method: 'POST',
+    credentials: 'include',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
     },
-    body: '{}',
+    body: JSON.stringify(organisationId ? { organisationId } : {}),
     cache: 'no-store',
   });
   const body = (await res.json()) as UpstreamPullResult & { error?: string };
@@ -77,10 +87,15 @@ export async function pullUpstreamStationTelemetry(): Promise<UpstreamPullResult
   return body;
 }
 
-export function createGatewayEventSource(sinceSeq: number): EventSource | null {
+export function createGatewayEventSource(
+  sinceSeq: number,
+  organisationId?: string | null
+): EventSource | null {
   if (typeof window === 'undefined' || typeof EventSource !== 'function') {
     return null;
   }
   const safeSince = Number.isFinite(sinceSeq) && sinceSeq > 0 ? Math.floor(sinceSeq) : 0;
-  return new EventSource(`/api/stations/stream?since=${safeSince}`);
+  const qs = new URLSearchParams({ since: String(safeSince) });
+  if (organisationId) qs.set('organisationId', organisationId);
+  return new EventSource(`/api/stations/stream?${qs.toString()}`, { withCredentials: true });
 }

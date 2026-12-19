@@ -354,7 +354,7 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
   );
   addKeyValueRow(
     'EASA GM2 Achieved Relative Accuracy:',
-    `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs <=${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% [${sufficiency.easaRelativeAccuracy.formula}] (${sufficiency.easaRelativeAccuracy.thresholdMet ? 'Threshold met' : 'Not yet met'})`
+    `All-Adult ${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} (<= ${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%) | Male ${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} | Female ${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} (<= ${sufficiency.genderTargetRelativeAccuracyPct.toFixed(2)}%)`
   );
   addKeyValueRow(
     'Flight-Cluster Limitation:',
@@ -362,7 +362,7 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
   );
   addKeyValueRow(
     'Sample Sufficiency Status:',
-    `${sufficiency.completionPct.toFixed(1)}% of ${sufficiency.requiredSample.toLocaleString()} all-adult target (${sufficiency.regulatoryMinimumReached ? 'Numerical sampling threshold reached' : 'Numerical sampling threshold not yet reached'})`
+    `${sufficiency.completionPct.toFixed(1)}% of ${sufficiency.requiredSample.toLocaleString()} all-adult target (${sufficiency.easaAllConditionsMet ? 'All EASA numerical conditions met' : sufficiency.regulatoryMinimumReached ? 'Minimum count reached; accuracy/other conditions pending' : 'Numerical sampling threshold not yet reached'})`
   );
   addKeyValueRow(
     'Representativeness Review:',
@@ -450,9 +450,83 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
       );
     }
   }
+  addSubheading('EASA GM2 Relative Accuracy Summary');
+  addCompactTable(
+    [
+      { header: 'Cohort', width: 42 },
+      { header: 'n / Req', width: 28, align: 'right' },
+      { header: 'Mean (kg)', width: 24, align: 'right' },
+      { header: 'SD (kg)', width: 22, align: 'right' },
+      { header: 'GM2 er', width: 24, align: 'right' },
+      { header: 'Limit', width: 20, align: 'right' },
+      { header: 'Status', width: maxW - 160, align: 'right' },
+    ],
+    [
+      [
+        'All-Adult',
+        `${sufficiency.easaRelativeAccuracy.n} / ${sufficiency.requiredSample}`,
+        fmtMass(sufficiency.easaRelativeAccuracy.mean),
+        fmtMass(sufficiency.easaRelativeAccuracy.stdDev),
+        sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+          ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%`
+          : 'N/A',
+        `<=${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%`,
+        sufficiency.easaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met',
+      ],
+      [
+        'Male',
+        `${sufficiency.maleEasaRelativeAccuracy.n} / ${sufficiency.categorySufficiency.male?.required ?? '-'}`,
+        fmtMass(sufficiency.maleEasaRelativeAccuracy.mean),
+        fmtMass(sufficiency.maleEasaRelativeAccuracy.stdDev),
+        sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+          ? `${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%`
+          : 'N/A',
+        `<=${sufficiency.maleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%`,
+        sufficiency.maleEasaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met',
+      ],
+      [
+        'Female',
+        `${sufficiency.femaleEasaRelativeAccuracy.n} / ${sufficiency.categorySufficiency.female?.required ?? '-'}`,
+        fmtMass(sufficiency.femaleEasaRelativeAccuracy.mean),
+        fmtMass(sufficiency.femaleEasaRelativeAccuracy.stdDev),
+        sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+          ? `${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%`
+          : 'N/A',
+        `<=${sufficiency.femaleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%`,
+        sufficiency.femaleEasaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met',
+      ],
+      ...(sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey'
+        ? [
+            [
+              'Checked Baggage',
+              `${sufficiency.baggageSufficiency.actualPieces} / ${sufficiency.baggageSufficiency.finalRequiredPieces}`,
+              'N/A',
+              'N/A',
+              sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null
+                ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(3)}%`
+                : 'N/A',
+              `<=${sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%`,
+              sufficiency.baggageSufficiency.overallMet ? 'Met' : 'Not Met',
+            ],
+          ]
+        : []),
+    ],
+    7.2
+  );
   addKeyValueRow(
     'All-Adult Ratio Assessment:',
-    `${sufficiency.allAdultRatioAssessment.modeLabel} (${sufficiency.allAdultRatioAssessment.regulatoryRef}) — ${sufficiency.allAdultRatioAssessment.statusLabel}`
+    `${sufficiency.allAdultRatioAssessment.modeLabel} (${sufficiency.allAdultRatioAssessment.regulatoryRef}) — ${sufficiency.allAdultRatioAssessment.statusLabel} [source: ${sufficiency.allAdultRatioAssessment.evidenceSourceType ?? 'standard_reference'}, flights: ${sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount ?? sufficiency.allAdultRatioAssessment.representativeFlightCount ?? 0}, verified: ${sufficiency.allAdultRatioAssessment.evidenceVerified ? 'yes' : 'no'}]`
+  );
+  addKeyValueRow(
+    'Ratio-Weighted All-Adult Mean:',
+    sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== null &&
+      sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== undefined
+      ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg unrounded / ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg rounded [${sufficiency.allAdultRatioAssessment.ratioWeightedStatus ?? 'N/A'}] | Pooled: ${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== null && sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== undefined ? `${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg.toFixed(2)} kg` : 'N/A'}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== null && sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== undefined ? ` (delta ${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg >= 0 ? '+' : ''}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg.toFixed(2)} kg)` : ''}`
+      : `Unavailable (${sufficiency.allAdultRatioAssessment.ratioWeightedStatus ?? 'Unavailable'})`
+  );
+  addKeyValueRow(
+    'Aircraft-Seat Applicability:',
+    `${sufficiency.aircraftApplicability.smallAeroplaneBandLabel} | All-adult revised (30+): ${sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'Yes' : 'No'} | Sample floor (40-seat/50x): ${sufficiency.aircraftApplicability.passengerSampleFloorRule}`
   );
   if (sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey') {
     addKeyValueRow(

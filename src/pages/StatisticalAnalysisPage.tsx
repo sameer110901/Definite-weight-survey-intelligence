@@ -740,19 +740,19 @@ export const StatisticalAnalysisPage: React.FC = () => {
                     Regulatory Sample Sufficiency &amp; EASA GM2 Assessment
                   </h2>
                   <p className="mt-0.5 text-xs text-[#64748B]">
-                    Clearly separates general descriptive Student’s <em>t</em> confidence intervals from the EASA GM2 achieved relative accuracy formula used for regulatory sufficiency.
+                    Clearly separates general descriptive Student’s <em>t</em> confidence intervals from EASA GM2 achieved relative accuracy for All-Adult, Male, Female, and Checked Baggage.
                   </p>
                 </div>
                 <StatusLabel
                   status={
-                    sufficiency.statisticalTargetReached && sufficiency.regulatoryMinimumReached
+                    sufficiency.easaAllConditionsMet
                       ? 'Met'
                       : 'In Progress'
                   }
                 />
               </div>
 
-              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+              <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3 text-xs">
                 <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
                   <div className="font-semibold text-[#10243A]">General Descriptive CI (t-based)</div>
                   <div className="mt-1 font-mono text-sm font-bold text-[#2463A6] tabular-nums">
@@ -772,7 +772,7 @@ export const StatisticalAnalysisPage: React.FC = () => {
 
                 <div className="rounded-md border border-[#2463A6]/40 bg-[#EAF2FA]/40 p-3.5">
                   <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
-                    <span>EASA GM2 Relative Accuracy</span>
+                    <span>All-Adult GM2 Relative Accuracy</span>
                     <StatusLabel
                       status={sufficiency.easaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met'}
                     />
@@ -784,8 +784,60 @@ export const StatisticalAnalysisPage: React.FC = () => {
                       : 'N/A'}
                   </div>
                   <div className="mt-1 text-[11px] text-[#475569]">
-                    Formula: (1.96 × s × 100) / (√n × mean) · Limit ≤
-                    {sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%
+                    n = {sufficiency.easaRelativeAccuracy.n.toLocaleString()} / {sufficiency.requiredSample.toLocaleString()} ·
+                    Limit ≤{sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#64748B] tabular-nums">
+                    Mean: {sufficiency.easaRelativeAccuracy.mean !== null ? `${sufficiency.easaRelativeAccuracy.mean.toFixed(2)} kg` : 'N/A'} ·
+                    SD: {sufficiency.easaRelativeAccuracy.stdDev !== null ? `${sufficiency.easaRelativeAccuracy.stdDev.toFixed(2)} kg` : 'N/A'}
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+                  <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
+                    <span>Male GM2 Relative Accuracy</span>
+                    <StatusLabel
+                      status={sufficiency.maleEasaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met'}
+                    />
+                  </div>
+                  <div className="mt-1 font-mono text-sm font-bold text-[#10243A] tabular-nums">
+                    er ={' '}
+                    {sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+                      ? `${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#475569]">
+                    n = {sufficiency.maleEasaRelativeAccuracy.n.toLocaleString()} /{' '}
+                    {sufficiency.categorySufficiency.male?.required.toLocaleString() ?? 'N/A'} ·
+                    Limit ≤{sufficiency.maleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#64748B] tabular-nums">
+                    Mean: {sufficiency.maleEasaRelativeAccuracy.mean !== null ? `${sufficiency.maleEasaRelativeAccuracy.mean.toFixed(2)} kg` : 'N/A'} ·
+                    SD: {sufficiency.maleEasaRelativeAccuracy.stdDev !== null ? `${sufficiency.maleEasaRelativeAccuracy.stdDev.toFixed(2)} kg` : 'N/A'}
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
+                  <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
+                    <span>Female GM2 Relative Accuracy</span>
+                    <StatusLabel
+                      status={sufficiency.femaleEasaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met'}
+                    />
+                  </div>
+                  <div className="mt-1 font-mono text-sm font-bold text-[#10243A] tabular-nums">
+                    er ={' '}
+                    {sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+                      ? `${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#475569]">
+                    n = {sufficiency.femaleEasaRelativeAccuracy.n.toLocaleString()} /{' '}
+                    {sufficiency.categorySufficiency.female?.required.toLocaleString() ?? 'N/A'} ·
+                    Limit ≤{sufficiency.femaleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#64748B] tabular-nums">
+                    Mean: {sufficiency.femaleEasaRelativeAccuracy.mean !== null ? `${sufficiency.femaleEasaRelativeAccuracy.mean.toFixed(2)} kg` : 'N/A'} ·
+                    SD: {sufficiency.femaleEasaRelativeAccuracy.stdDev !== null ? `${sufficiency.femaleEasaRelativeAccuracy.stdDev.toFixed(2)} kg` : 'N/A'}
                   </div>
                 </div>
 
@@ -807,6 +859,12 @@ export const StatisticalAnalysisPage: React.FC = () => {
                     {sufficiency.allAdultRatioAssessment.regulatoryRef} · 84% rule:{' '}
                     {sufficiency.allAdultRatioAssessment.rule84Applied ? 'Applied' : 'Not applied'}
                   </div>
+                  {sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount !== undefined && (
+                    <div className="mt-0.5 text-[11px] text-[#64748B]">
+                      Distinct flights: {sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount} ·{' '}
+                      {sufficiency.allAdultRatioAssessment.evidenceVerified ? 'Verified source' : 'Unverified manual entry'}
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
@@ -834,6 +892,92 @@ export const StatisticalAnalysisPage: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {/* Ratio-Standardised All-Adult Average vs Pooled Sample Mean */}
+              <div className="mt-3 grid gap-3 sm:grid-cols-2 text-xs">
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#10243A]">
+                      Ratio-Weighted All-Adult Average ({sufficiency.allAdultRatioAssessment.ratioLabel})
+                    </span>
+                    <StatusLabel
+                      status={
+                        sufficiency.allAdultRatioAssessment.ratioWeightedStatus === 'Valid'
+                          ? 'Met'
+                          : sufficiency.allAdultRatioAssessment.ratioWeightedStatus === 'Provisional'
+                          ? 'Pending'
+                          : 'Not Available'
+                      }
+                    />
+                  </div>
+                  <div className="mt-1.5 font-mono text-sm font-bold text-[#2463A6] tabular-nums">
+                    {sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== null &&
+                    sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== undefined
+                      ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg (rounded: ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg)`
+                      : 'Unavailable'}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#64748B] tabular-nums">
+                    Pooled sample mean (never substituted):{' '}
+                    {sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== null &&
+                    sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== undefined
+                      ? `${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg.toFixed(2)} kg`
+                      : 'N/A'}
+                    {sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== null &&
+                    sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== undefined
+                      ? ` · Δ ${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg >= 0 ? '+' : ''}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg.toFixed(2)} kg`
+                      : ''}
+                  </div>
+                  {sufficiency.allAdultRatioAssessment.ratioWeightedNote && (
+                    <div className="mt-1 text-[11px] text-[#475569]">
+                      {sufficiency.allAdultRatioAssessment.ratioWeightedNote}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#10243A]">
+                      Aircraft-Seat Applicability &amp; Floor
+                    </span>
+                    <StatusLabel
+                      status={
+                        sufficiency.aircraftApplicability.applicableRuleSet === 'easa_aeroplane'
+                          ? 'Verified'
+                          : 'Review Required'
+                      }
+                    />
+                  </div>
+                  <div className="mt-1.5 text-[11px] font-medium text-[#172B3A]">
+                    {sufficiency.aircraftApplicability.smallAeroplaneBandLabel}
+                  </div>
+                  <div className="mt-1 text-[11px] text-[#64748B]">
+                    All-adult revised average (30+ rule):{' '}
+                    <strong>{sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'Permitted' : 'Not permitted'}</strong>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[#64748B]">
+                    Sample floor (separate 40-seat / 50× rule):{' '}
+                    <strong>{sufficiency.aircraftApplicability.passengerSampleFloorRule}</strong>
+                  </div>
+                </div>
+              </div>
+
+              {!sufficiency.easaAllConditionsMet &&
+                (sufficiency.categorySufficiency.male || sufficiency.categorySufficiency.female) &&
+                (!sufficiency.maleEasaRelativeAccuracy.thresholdMet ||
+                  !sufficiency.femaleEasaRelativeAccuracy.thresholdMet) && (
+                  <div className="mt-3 rounded border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-900">
+                    <strong>Separate Gender Accuracy Not Yet Met:</strong>{' '}
+                    Male GM2 er ={' '}
+                    {sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+                      ? `${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}{' '}
+                    / Female GM2 er ={' '}
+                    {sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null
+                      ? `${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%`
+                      : 'N/A'}{' '}
+                    (both must be ≤{sufficiency.genderTargetRelativeAccuracyPct.toFixed(2)}% when separate gender targets apply).
+                  </div>
+                )}
 
               <div className="mt-3 rounded border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
                 <strong>Unadjusted Flight-Cluster Limitation:</strong>{' '}

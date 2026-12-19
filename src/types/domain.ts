@@ -113,6 +113,40 @@ export type AllAdultRatioMode =
   | 'holiday_50_50'
   | 'alternative_custom';
 
+export interface FlightRatioEvidenceRow {
+  flightInstanceId: string;
+  flightNumber: string;
+  flightDate: string;
+  routeCode: string;
+  direction: 'Outbound' | 'Inbound' | 'Unknown';
+  operator?: string;
+  adultMaleCount: number;
+  adultFemaleCount: number;
+}
+
+export interface FlightRatioDistribution {
+  distinctFlightCount: number;
+  minMalePct: number;
+  medianMalePct: number;
+  p84MalePct: number;
+  maxMalePct: number;
+}
+
+export type AircraftCategory = 'aeroplane' | 'helicopter' | 'other';
+
+export interface AircraftApplicabilityResult {
+  aircraftCategory: AircraftCategory;
+  seatingCapacity: number;
+  applicableRuleSet: 'easa_aeroplane' | 'requires_source_validation';
+  separateMaleFemaleRevisedAllowed: boolean;
+  allAdultRevisedAllowed: boolean;
+  smallAeroplaneIncrementKg: number;
+  smallAeroplaneBandLabel: string;
+  passengerSampleFloor: number | null;
+  passengerSampleFloorRule: string;
+  notes: string[];
+}
+
 export interface AllAdultRatioConfig {
   mode: AllAdultRatioMode;
   customMaleSharePct?: number;
@@ -121,6 +155,10 @@ export interface AllAdultRatioConfig {
   observed84thPercentileMalePct?: number;
   evidenceSourceRef?: string;
   justificationNote?: string;
+  importedFlightRecords?: FlightRatioEvidenceRow[];
+  importedSourceName?: string;
+  importedAt?: string;
+  importedChecksumSha256?: string;
 }
 
 export interface AllAdultRatioAssessment {
@@ -141,6 +179,24 @@ export interface AllAdultRatioAssessment {
   statusLabel: string;
   assumptions: string[];
   warnings: string[];
+  // Stage F3: Ratio-weighted all-adult mass derived from separate Male/Female sample means
+  pooledAdultMeanKg?: number | null;
+  maleMeanKg?: number | null;
+  femaleMeanKg?: number | null;
+  ratioWeightedAllAdultMeanUnroundedKg?: number | null;
+  ratioWeightedAllAdultMeanRoundedKg?: number | null;
+  pooledVsRatioDeltaKg?: number | null;
+  ratioWeightedStatus?: 'Valid' | 'Provisional' | 'Unavailable';
+  ratioWeightedNote?: string;
+  // Stage F4: Evidence-based alternative ratio provenance
+  distinctFlightInstanceCount?: number;
+  evidenceSourceType?:
+    | 'standard_reference'
+    | 'individual_flight_observations'
+    | 'imported_flight_summary'
+    | 'manual_entry_unverified';
+  evidenceVerified?: boolean;
+  flightRatioDistribution?: FlightRatioDistribution | null;
 }
 
 export interface EasaRelativeAccuracyResult {

@@ -8,16 +8,19 @@ import {
   extractStationToken,
   FixedWindowRateLimiter,
   isSameOriginRequest,
+  parseStationRegistryEnv,
   probeUpstreamEndpoint,
   pullUpstreamTelemetry,
   readServerGatewayConfig,
   StationGatewayStore,
   verifyStationAuthToken,
+  type TrustedStationRegistration,
 } from './src/server/stationGateway.ts';
 import {
   buildStorageStatusReport,
   readSupabaseServerConfig,
   refreshSupabaseAccessToken,
+  revokeSupabaseSession,
   ROLE_PERMISSIONS_SERVER,
   signInWithSupabasePassword,
   SupabasePostgrestWorkspaceBackend,
@@ -104,10 +107,17 @@ export function createServerApp(
     telemetryRetryOptions?: { maxRetries?: number; baseDelayMs?: number };
     signInOverride?: typeof signInWithSupabasePassword;
     refreshOverride?: typeof refreshSupabaseAccessToken;
+    revokeOverride?: typeof revokeSupabaseSession;
+    stationRegistry?: TrustedStationRegistration[];
   } = {}
 ) {
   const app = express();
   const store = options.store || new StationGatewayStore();
+  const registryEntries =
+    options.stationRegistry ?? parseStationRegistryEnv(process.env.SMART_STATION_REGISTRY_JSON);
+  for (const reg of registryEntries) {
+    store.registerTrustedStation(reg);
+  }
   const probeLimiter = new FixedWindowRateLimiter(20, 60_000);
   const ingestLimiter = new FixedWindowRateLimiter(240, 60_000);
   const workspaceLimiter = new FixedWindowRateLimiter(60, 60_000);
@@ -125,8 +135,12 @@ export function createServerApp(
         typeof payload.organisationId === 'string' && payload.organisationId.trim()
           ? payload.organisationId.trim()
           : '';
-      const stationOrg = store.getStationOrganisationId(event.stationId) || '';
-      const orgId = payloadOrg || stationOrg || (options.telemetryOrganisationId || '').trim();
+      // Authoritative resolution: trusted server-side registry ALWAYS overrides payload claims
+      const orgId =
+        store.getTrustedStation(event.stationId)?.organisationId ||
+        store.getStationOrganisationId(event.stationId) ||
+        payloadOrg ||
+        (options.telemetryOrganisationId || '').trim();
       if (!orgId) {
         telemetryUnscopedDropped += 1;
         console.error(
@@ -166,6 +180,7 @@ export function createServerApp(
         failedCount: 0,
         pendingCount: 0,
         retriedCount: 0,
+        deadLetterCount: 0,
         lastError: null,
         lastSuccessAt: null,
         unscopedRejectedCount: telemetryUnscopedDropped,
@@ -186,6 +201,7 @@ export function createServerApp(
       : verifySupabaseAccessToken(authHeader, config);
   const signInImpl = options.signInOverride || signInWithSupabasePassword;
   const refreshImpl = options.refreshOverride || refreshSupabaseAccessToken;
+  const revokeImpl = options.revokeOverride || revokeSupabaseSession;
 
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
@@ -227,14 +243,6 @@ export function createServerApp(
   };
 
   const requireStationAuth = (req: Request, res: Response, next: NextFunction) => {
-    const config = readServerGatewayConfig();
-    if (!config.inboundConfigured || !config.inboundMeetsMinLength) {
-      res.status(503).json({
-        error:
-          'Smart Station inbound ingestion credentials are not configured on the server. Set SMART_STATION_INGEST_API_KEY in Secrets.',
-      });
-      return;
-    }
     const rate = ingestLimiter.allow(getClientIp(req));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
@@ -249,6 +257,33 @@ export function createServerApp(
           ? req.headers['x-station-api-key']
           : undefined,
     });
+    const stationId =
+      typeof req.body?.stationId === 'string'
+        ? req.body.stationId.trim()
+        : typeof req.query.stationId === 'string'
+        ? req.query.stationId.trim()
+        : '';
+
+    if (stationId && store.hasTrustedRegistry()) {
+      const credCheck = store.verifyTrustedStationCredential(stationId, token);
+      if (credCheck === 'matched') {
+        next();
+        return;
+      }
+      if (credCheck === 'mismatch') {
+        res.status(401).json({ error: 'Unauthorized station credential.' });
+        return;
+      }
+    }
+
+    const config = readServerGatewayConfig();
+    if (!config.inboundConfigured || !config.inboundMeetsMinLength) {
+      res.status(503).json({
+        error:
+          'Smart Station inbound ingestion credentials are not configured on the server. Set SMART_STATION_INGEST_API_KEY in Secrets.',
+      });
+      return;
+    }
     if (!verifyStationAuthToken(token, config.inboundApiKey)) {
       res.status(401).json({ error: 'Unauthorized station credential.' });
       return;
@@ -320,6 +355,7 @@ export function createServerApp(
         .json({ error: 'Access denied: user is not an active member of this organisation.' });
       return;
     }
+    res.locals.stationOrganisationId = organisationId;
     next();
   };
 
@@ -357,12 +393,70 @@ export function createServerApp(
     (req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const sinceParam = typeof req.query.since === 'string' ? Number(req.query.since) : 0;
-      const events = store.getEventsSince(sinceParam);
+      const filterOrg =
+        typeof res.locals.stationOrganisationId === 'string' && res.locals.stationOrganisationId
+          ? res.locals.stationOrganisationId
+          : typeof req.query.organisationId === 'string'
+          ? req.query.organisationId.trim()
+          : '';
+      const events = store.getEventsSince(sinceParam, filterOrg || undefined);
       const config = readServerGatewayConfig();
       res.json({
         events,
+        organisationId: filterOrg || null,
         latestSeq: store.buildReadinessReport(config).latestEventSeq,
         serverTime: new Date().toISOString(),
+      });
+    }
+  );
+
+  app.get(
+    '/api/stations/dead-letter',
+    requireStationAuthIfConfigured,
+    (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const filterOrg =
+        typeof res.locals.stationOrganisationId === 'string' && res.locals.stationOrganisationId
+          ? res.locals.stationOrganisationId
+          : typeof req.query.organisationId === 'string'
+          ? req.query.organisationId.trim()
+          : '';
+      res.json({
+        organisationId: filterOrg || null,
+        deadLetters: telemetryQueue ? telemetryQueue.getDeadLetterEvents(filterOrg || undefined) : [],
+        status: getTelemetryPersistenceStatus(),
+      });
+    }
+  );
+
+  app.post(
+    '/api/stations/dead-letter/retry',
+    requireSameOrigin,
+    requireStationAuthIfConfigured,
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const supaConfig = getSupabaseConfig();
+      if (supaConfig.configured) {
+        const ctx = await requireWorkspaceMember(req, res, 'canWriteWorkspace');
+        if (!ctx) return;
+      }
+      const filterOrg =
+        typeof res.locals.stationOrganisationId === 'string' && res.locals.stationOrganisationId
+          ? res.locals.stationOrganisationId
+          : typeof req.body?.organisationId === 'string'
+          ? req.body.organisationId.trim()
+          : typeof req.query.organisationId === 'string'
+          ? req.query.organisationId.trim()
+          : '';
+      if (!telemetryQueue) {
+        res.status(503).json({ error: 'Telemetry persistence queue is not enabled.' });
+        return;
+      }
+      const result = await telemetryQueue.retryDeadLetterEvents(filterOrg || undefined);
+      res.json({
+        organisationId: filterOrg || null,
+        result,
+        status: getTelemetryPersistenceStatus(),
       });
     }
   );
@@ -372,6 +466,12 @@ export function createServerApp(
     requireStationAuthIfConfigured,
     (req: Request, res: Response) => {
       const config = readServerGatewayConfig();
+      const filterOrg =
+        typeof res.locals.stationOrganisationId === 'string' && res.locals.stationOrganisationId
+          ? res.locals.stationOrganisationId
+          : typeof req.query.organisationId === 'string'
+          ? req.query.organisationId.trim()
+          : '';
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
@@ -387,15 +487,25 @@ export function createServerApp(
       res.write(
         `event: readiness\ndata: ${JSON.stringify({
           ready: config.inboundConfigured && config.inboundMeetsMinLength,
+          organisationId: filterOrg || null,
           serverTime: new Date().toISOString(),
         })}\n\n`
       );
 
-      for (const backlog of store.getEventsSince(sinceParam)) {
+      for (const backlog of store.getEventsSince(sinceParam, filterOrg || undefined)) {
         res.write(`id: ${backlog.seq}\nevent: telemetry\ndata: ${JSON.stringify(backlog)}\n\n`);
       }
 
       const unsubscribe = store.subscribe((event) => {
+        if (filterOrg) {
+          const evtOrg =
+            store.getTrustedStation(event.stationId)?.organisationId ||
+            store.getStationOrganisationId(event.stationId) ||
+            (typeof event.payload?.organisationId === 'string'
+              ? event.payload.organisationId.trim()
+              : '');
+          if (evtOrg !== filterOrg) return;
+        }
         res.write(`id: ${event.seq}\nevent: telemetry\ndata: ${JSON.stringify(event)}\n\n`);
       });
 
@@ -460,7 +570,28 @@ export function createServerApp(
         ? req.headers['x-idempotency-key']
         : undefined;
     const result = store.ingestMeasurement(req.body, headerKey, 'inbound_hardware');
-    res.status(result.httpStatus).json(result);
+    let persistenceStatus = result.persistenceStatus;
+    if (!persistenceStatus) {
+      if (result.httpStatus === 409 || result.outcome === 'Duplicate') {
+        persistenceStatus = 'duplicate';
+      } else if (result.httpStatus === 403) {
+        persistenceStatus = 'unscoped_rejected';
+      } else if (result.outcome === 'Accepted') {
+        if (!telemetryQueue) {
+          persistenceStatus = 'disabled';
+        } else {
+          const stationId =
+            typeof req.body?.stationId === 'string' ? req.body.stationId.trim() : '';
+          const resolvedOrg =
+            result.organisationId ||
+            store.getTrustedStation(stationId)?.organisationId ||
+            store.getStationOrganisationId(stationId) ||
+            (options.telemetryOrganisationId || '').trim();
+          persistenceStatus = resolvedOrg ? 'queued' : 'unscoped_rejected';
+        }
+      }
+    }
+    res.status(result.httpStatus).json({ ...result, persistenceStatus });
   });
 
   app.post(
@@ -568,10 +699,21 @@ export function createServerApp(
     res.json({ authenticated: true, user: result.session.user });
   });
 
-  app.post('/api/auth/logout', requireSameOrigin, (_req: Request, res: Response) => {
+  app.post('/api/auth/logout', requireSameOrigin, async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
+    const config = getSupabaseConfig();
+    const authHeader = resolveAuthHeader(req);
+    const bearer =
+      authHeader && authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+    let revokedOnProvider = false;
+    if (config.configured && bearer) {
+      const revoked = await revokeImpl(bearer, config);
+      revokedOnProvider = revoked.ok;
+    }
     clearSessionCookies(res);
-    res.json({ authenticated: false, loggedOut: true });
+    res.json({ authenticated: false, loggedOut: true, revokedOnProvider });
   });
 
   app.get('/api/auth/session', async (req: Request, res: Response) => {
@@ -764,13 +906,32 @@ export function createServerApp(
         return;
       }
 
+      // Reject client-supplied actor/role spoofing (server always derives identity from verified session)
+      const spoofedUpdatedBy =
+        typeof req.body?.updatedBy === 'string' ? req.body.updatedBy.trim() : '';
+      const spoofedActorId =
+        typeof req.body?.actorId === 'string' ? req.body.actorId.trim() : '';
+      const spoofedRole =
+        typeof req.body?.role === 'string' ? req.body.role.trim() : '';
+      if (
+        (spoofedUpdatedBy && spoofedUpdatedBy !== ctx.user.id) ||
+        (spoofedActorId && spoofedActorId !== ctx.user.id) ||
+        (spoofedRole && spoofedRole !== ctx.membership.role)
+      ) {
+        res.status(403).json({
+          error: 'Access denied: client-supplied actor identity or role does not match verified session.',
+        });
+        return;
+      }
+
       try {
-        // Section-level RBAC check before writing snapshot (prevents Data Collector modifying org/users/settings)
+        // Section-level RBAC + cross-org payload check before writing snapshot
         const existing = await ctx.backend.getSnapshot(ctx.organisationId, ctx.token);
         const rbacCheck = validateWorkspaceWritePermissions(
           ctx.membership.role,
           existing?.payload ?? null,
-          payload
+          payload,
+          ctx.organisationId
         );
         if (!rbacCheck.allowed) {
           res.status(403).json({
@@ -881,8 +1042,15 @@ async function startServer() {
 
   const supabaseConfig = readSupabaseServerConfig(process.env);
   const telemetryOrgId = (process.env.TELEMETRY_ORGANISATION_ID || '').trim();
+  const parsedRegistry = parseStationRegistryEnv(process.env.SMART_STATION_REGISTRY_JSON);
+  const registryOrgIds = Array.from(new Set(parsedRegistry.map((r) => r.organisationId)));
+  const allRestoreOrgIds = Array.from(
+    new Set([telemetryOrgId, ...registryOrgIds].filter(Boolean))
+  );
   const telemetryBackend =
-    supabaseConfig.configured && supabaseConfig.serviceRoleKeyConfigured && telemetryOrgId
+    supabaseConfig.configured &&
+    supabaseConfig.serviceRoleKeyConfigured &&
+    allRestoreOrgIds.length > 0
       ? new SupabasePostgrestWorkspaceBackend(supabaseConfig)
       : null;
 
@@ -890,38 +1058,41 @@ async function startServer() {
     telemetryBackend
       ? {
           telemetryOrganisationId: telemetryOrgId,
+          stationRegistry: parsedRegistry,
           onTelemetryPersist: (record) => telemetryBackend.persistTelemetryEvent(record),
         }
-      : {}
+      : { stationRegistry: parsedRegistry }
   );
 
-  // Restore persisted telemetry events after server restart (deduplicated, no re-emit)
-  if (telemetryBackend && telemetryOrgId) {
-    try {
-      const restored = await telemetryBackend.loadTelemetryEvents(telemetryOrgId, 0);
-      let count = 0;
-      for (const rec of restored) {
-        if (
-          store.restorePersistedEvent({
-            seq: rec.seq,
-            kind: rec.eventType,
-            stationId: rec.stationId,
-            organisationId: rec.organisationId,
-            idempotencyKey: rec.idempotencyKey,
-            payload: rec.payload,
-            receivedAt: rec.receivedAt,
-          })
-        ) {
-          count += 1;
+  // Restore persisted telemetry events after server restart across all configured organisations
+  if (telemetryBackend && allRestoreOrgIds.length > 0) {
+    for (const orgId of allRestoreOrgIds) {
+      try {
+        const restored = await telemetryBackend.loadTelemetryEvents(orgId, 0);
+        let count = 0;
+        for (const rec of restored) {
+          if (
+            store.restorePersistedEvent({
+              seq: rec.seq,
+              kind: rec.eventType,
+              stationId: rec.stationId,
+              organisationId: rec.organisationId,
+              idempotencyKey: rec.idempotencyKey,
+              payload: rec.payload,
+              receivedAt: rec.receivedAt,
+            })
+          ) {
+            count += 1;
+          }
         }
+        if (count > 0) {
+          console.log(`[startup] Restored ${count} persisted telemetry event(s) for ${orgId}.`);
+        }
+      } catch (err) {
+        console.warn(
+          `[startup warning] Failed to restore persisted telemetry events for ${orgId}: ${err instanceof Error ? err.message : 'Unknown error'}`
+        );
       }
-      if (count > 0) {
-        console.log(`[startup] Restored ${count} persisted telemetry event(s) for ${telemetryOrgId}.`);
-      }
-    } catch (err) {
-      console.warn(
-        `[startup warning] Failed to restore persisted telemetry events: ${err instanceof Error ? err.message : 'Unknown error'}`
-      );
     }
   }
   const isProd = process.env.NODE_ENV === 'production';

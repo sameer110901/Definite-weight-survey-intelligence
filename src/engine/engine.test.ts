@@ -26,7 +26,10 @@ import {
   evaluateMeasurementEligibility,
   isAdultPassengerCategory,
 } from './eligibility';
-import { evaluateSurveyMeasurementEligibilities } from './selectors';
+import {
+  evaluateSurveyMeasurementEligibilities,
+  groupBySurveyWithStableRefs,
+} from './selectors';
 import { buildSurveyReportBundle } from './reporting';
 import { generateSurveyPdfBlob } from './pdfReport';
 import { createDemoAppState, DEFAULT_METHODOLOGY_PROFILES } from '../data/seedData';
@@ -859,3 +862,27 @@ test('Test 15: Seed workspace MUC-BKK, MUC-PVG, MUC-PEK scenarios produce exact 
   assert.equal(csvVal[3].parsed.personalBelongingsIncluded, 'Unknown');
   assert.equal(csvVal[3].parsed.handBaggageIncluded, 'Unknown');
 });
+
+test('Stage F6: groupBySurveyWithStableRefs preserves references for unchanged surveys and invalidates only modified survey', () => {
+  const mA1 = makeMeasurement('PM-A1', { surveyId: 'srv-a' });
+  const mB1 = makeMeasurement('PM-B1', { surveyId: 'srv-b' });
+  const mB2 = makeMeasurement('PM-B2', { surveyId: 'srv-b' });
+
+  const first = groupBySurveyWithStableRefs([mA1, mB1, mB2]);
+  assert.equal(first.get('srv-a')?.length, 1);
+  assert.equal(first.get('srv-b')?.length, 2);
+
+  // Add a measurement to srv-a only; srv-b array reference must remain strictly identical
+  const mA2 = makeMeasurement('PM-A2', { surveyId: 'srv-a' });
+  const second = groupBySurveyWithStableRefs([mA1, mA2, mB1, mB2], first);
+  assert.notEqual(second.get('srv-a'), first.get('srv-a'));
+  assert.equal(second.get('srv-a')?.length, 2);
+  assert.equal(second.get('srv-b'), first.get('srv-b'));
+
+  // Mutate an item reference inside srv-b; srv-b must invalidate while srv-a stays identical
+  const mB2Edited = makeMeasurement('PM-B2', { surveyId: 'srv-b', measuredMassKg: 88.8 });
+  const third = groupBySurveyWithStableRefs([mA1, mA2, mB1, mB2Edited], second);
+  assert.equal(third.get('srv-a'), second.get('srv-a'));
+  assert.notEqual(third.get('srv-b'), second.get('srv-b'));
+});
+

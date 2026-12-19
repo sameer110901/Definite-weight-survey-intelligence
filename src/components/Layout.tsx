@@ -40,10 +40,31 @@ export const Layout: React.FC<{
   onOpenCreateWizard: () => void;
   children: React.ReactNode;
 }> = ({ activeNav, onNavigate, onOpenCreateWizard, children }) => {
-  const { state, currentUser, permissions, activeSurvey, setActiveSurveyId, setCurrentUserId } =
-    useAppStore();
+  const {
+    state,
+    currentUser,
+    permissions,
+    activeSurvey,
+    setActiveSurveyId,
+    setCurrentUserId,
+    storageMode,
+    workspaceViewState,
+    selectedOrganisationId,
+    authOrganisations,
+  } = useAppStore();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const activeCloudOrg = selectedOrganisationId
+    ? authOrganisations.find((m) => m.organisationId === selectedOrganisationId) || null
+    : null;
+  const sidebarOrgLabel =
+    storageMode === 'production'
+      ? activeCloudOrg?.organisationName || selectedOrganisationId || 'Cloud Organisation'
+      : 'Definite Weight';
+  const sidebarEnvLabel =
+    storageMode === 'production' ? 'Cloud Workspace' : 'Demo Workspace';
+  const workspaceLoadedForActions =
+    storageMode === 'demo' || workspaceViewState === 'loaded';
 
   const currentNavLabel = NAV_ITEMS.find((n) => n.id === activeNav)?.label || 'Overview';
 
@@ -99,13 +120,19 @@ export const Layout: React.FC<{
       {/* Bottom Workspace Block */}
       <div className="border-t border-white/10 px-4 py-3.5 text-xs">
         <div className="space-y-1 text-[11px] text-slate-400">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span>Organisation:</span>
-            <span className="font-medium text-slate-200">Definite Weight</span>
+            <span className="truncate font-medium text-slate-200">{sidebarOrgLabel}</span>
           </div>
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span>Environment:</span>
-            <span className="font-medium text-amber-300">Demo Workspace</span>
+            <span
+              className={`font-medium ${
+                storageMode === 'production' ? 'text-emerald-300' : 'text-amber-300'
+              }`}
+            >
+              {sidebarEnvLabel}
+            </span>
           </div>
         </div>
 
@@ -190,37 +217,48 @@ export const Layout: React.FC<{
                 </span>
               </nav>
 
-              <span className="hidden text-xs text-[#64748B] xl:inline" aria-hidden="true">
-                ·
-              </span>
-              <span className="hidden text-xs font-medium text-[#D98B20] xl:inline whitespace-nowrap">
-                DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS
-              </span>
+              {storageMode === 'demo' && (
+                <>
+                  <span className="hidden text-xs text-[#64748B] xl:inline" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="hidden text-xs font-medium text-[#D98B20] xl:inline whitespace-nowrap">
+                    DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS
+                  </span>
+                </>
+              )}
             </div>
 
             <div className="flex items-center gap-3">
               <div className="hidden md:flex">
                 <StorageStatusBadge compact onClick={() => onNavigate('settings')} />
               </div>
-              <div className="hidden items-center gap-2 sm:flex">
-                <label htmlFor="global-survey-selector" className="text-xs text-[#64748B] whitespace-nowrap">
-                  Active Survey:
-                </label>
-                <select
-                  id="global-survey-selector"
-                  value={activeSurvey?.id || ''}
-                  onChange={(e) => setActiveSurveyId(e.target.value)}
-                  className="max-w-[230px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#172B3A] focus-visible:outline-2 focus-visible:outline-[#2463A6]"
-                >
-                  {state.surveys.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.referenceId} · {s.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {workspaceLoadedForActions && (
+                <div className="hidden items-center gap-2 sm:flex">
+                  <label htmlFor="global-survey-selector" className="text-xs text-[#64748B] whitespace-nowrap">
+                    Active Survey:
+                  </label>
+                  <select
+                    id="global-survey-selector"
+                    value={activeSurvey?.id || ''}
+                    onChange={(e) => setActiveSurveyId(e.target.value)}
+                    disabled={state.surveys.length === 0}
+                    className="max-w-[230px] rounded-md border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs font-medium text-[#172B3A] focus-visible:outline-2 focus-visible:outline-[#2463A6] disabled:opacity-50"
+                  >
+                    {state.surveys.length === 0 ? (
+                      <option value="">No surveys yet</option>
+                    ) : (
+                      state.surveys.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.referenceId} · {s.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+              )}
 
-              {permissions.canManageSurveys && activeNav !== 'overview' && activeNav !== 'projects' && (
+              {workspaceLoadedForActions && permissions.canManageSurveys && activeNav !== 'overview' && activeNav !== 'projects' && (
                 <button
                   type="button"
                   onClick={onOpenCreateWizard}
@@ -234,7 +272,11 @@ export const Layout: React.FC<{
           </div>
 
           <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-[#D98B20] xl:hidden">
-            <span>DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS</span>
+            <span>
+              {storageMode === 'demo'
+                ? 'DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS'
+                : `${sidebarOrgLabel} · ${sidebarEnvLabel}`}
+            </span>
             <span className="md:hidden">
               <StorageStatusBadge compact onClick={() => onNavigate('settings')} />
             </span>

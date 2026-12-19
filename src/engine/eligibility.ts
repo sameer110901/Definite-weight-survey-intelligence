@@ -440,6 +440,12 @@ export function evaluateMeasurementEligibility(
       referenceLoadKg: measurement.measuredMassKg,
       thresholds,
     });
+    if (!equipmentCompliance.calibrationValidOnDate && effectiveCalibrationStatus === 'Verified') {
+      effectiveCalibrationStatus =
+        !device.calibrationCertRef?.trim() && !(calibrationRecords || []).some((r) => r.deviceId === device.deviceId)
+          ? 'Missing'
+          : 'Unverified';
+    }
     if (!equipmentCompliance.compliant) {
       // Check non-calibration spec/deviation failures against reviewer overrides
       const eqOv =

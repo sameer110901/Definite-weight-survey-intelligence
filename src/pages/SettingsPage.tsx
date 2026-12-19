@@ -32,6 +32,9 @@ export const SettingsPage: React.FC = () => {
     importWorkspaceBackup,
     resetDemoWorkspace,
     storageMode,
+    workspaceViewState,
+    hasUnsavedCloudChanges,
+    canInitializeEmptyWorkspace,
     supabaseConfigured,
     authUser,
     authOrganisations,
@@ -44,6 +47,7 @@ export const SettingsPage: React.FC = () => {
     signIn,
     signOut,
     selectOrganisation,
+    initializeCloudWorkspace,
     reloadCloudWorkspace,
     saveCloudWorkspace,
     migrateLocalWorkspaceToCloud,
@@ -75,6 +79,8 @@ export const SettingsPage: React.FC = () => {
   const [allowOverwriteMigration, setAllowOverwriteMigration] = useState(false);
   const [migrating, setMigrating] = useState(false);
   const [migrationResultMsg, setMigrationResultMsg] = useState('');
+  const [pendingSwitchOrgId, setPendingSwitchOrgId] = useState<string | null>(null);
+  const [switchingOrg, setSwitchingOrg] = useState(false);
 
   useEffect(() => {
     if (selectedOrganisationId) {
@@ -729,15 +735,22 @@ export const SettingsPage: React.FC = () => {
                     <select
                       id="active-org-select"
                       value={selectedOrganisationId || ''}
+                      disabled={switchingOrg}
                       onChange={async (e) => {
-                        const res = await selectOrganisation(e.target.value);
+                        const target = e.target.value;
+                        const res = await selectOrganisation(target);
+                        if (res.requiresUnsavedDecision) {
+                          setPendingSwitchOrgId(target);
+                          return;
+                        }
+                        setPendingSwitchOrgId(null);
                         if (res.ok) {
-                          showNotice(`Loaded organisation workspace ${e.target.value}.`);
+                          showNotice(`Switched to organisation workspace ${target}.`);
                         } else if (res.error) {
                           setImportError(res.error);
                         }
                       }}
-                      className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                      className="rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs disabled:opacity-60"
                     >
                       {authOrganisations.map((m) => (
                         <option key={m.organisationId} value={m.organisationId}>
@@ -758,9 +771,26 @@ export const SettingsPage: React.FC = () => {
                 )}
               </div>
               <div className="flex items-center gap-2">
+                {workspaceViewState === 'empty_org' && canInitializeEmptyWorkspace && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await initializeCloudWorkspace();
+                      if (res.ok) showNotice('Initialised clean empty cloud workspace.');
+                      else if (res.error) setImportError(res.error);
+                    }}
+                    className="rounded bg-[#2463A6] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#10243A]"
+                  >
+                    Create Empty Workspace
+                  </button>
+                )}
                 <button
                   type="button"
-                  disabled={authOrganisations.length === 0 || !selectedOrganisationId}
+                  disabled={
+                    authOrganisations.length === 0 ||
+                    !selectedOrganisationId ||
+                    workspaceViewState !== 'loaded'
+                  }
                   onClick={async () => {
                     const res = await saveCloudWorkspace();
                     if (res.ok) showNotice('Saved workspace snapshot to cloud.');
@@ -785,6 +815,7 @@ export const SettingsPage: React.FC = () => {
                   onClick={async () => {
                     setAuthMessage('');
                     setMigrationResultMsg('');
+                    setPendingSwitchOrgId(null);
                     setAllowOverwriteMigration(false);
                     setShowMigrateConfirm(false);
                     await signOut();
@@ -795,6 +826,65 @@ export const SettingsPage: React.FC = () => {
                   Sign Out
                 </button>
               </div>
+              {hasUnsavedCloudChanges && !pendingSwitchOrgId && (
+                <div className="w-full rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+                  Unsaved changes pending for organisation <span className="font-mono">{selectedOrganisationId}</span>.
+                </div>
+              )}
+              {pendingSwitchOrgId && (
+                <div className="w-full rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+                  <p className="font-semibold">
+                    Unsaved changes in <span className="font-mono">{selectedOrganisationId}</span> before switching to{' '}
+                    <span className="font-mono">{pendingSwitchOrgId}</span>
+                  </p>
+                  <p className="mt-1 text-[11px]">
+                    Save your changes to the current organisation first, or discard them to isolate and load the target organisation.
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={switchingOrg}
+                      onClick={async () => {
+                        setSwitchingOrg(true);
+                        const res = await selectOrganisation(pendingSwitchOrgId, {
+                          unsavedStrategy: 'save_first',
+                        });
+                        setSwitchingOrg(false);
+                        setPendingSwitchOrgId(null);
+                        if (res.ok) showNotice(`Saved current org and switched to ${pendingSwitchOrgId}.`);
+                        else if (res.error) setImportError(res.error);
+                      }}
+                      className="rounded bg-[#2463A6] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#10243A] disabled:opacity-60"
+                    >
+                      Save &amp; Switch
+                    </button>
+                    <button
+                      type="button"
+                      disabled={switchingOrg}
+                      onClick={async () => {
+                        setSwitchingOrg(true);
+                        const res = await selectOrganisation(pendingSwitchOrgId, {
+                          unsavedStrategy: 'discard',
+                        });
+                        setSwitchingOrg(false);
+                        setPendingSwitchOrgId(null);
+                        if (res.ok) showNotice(`Discarded unsaved edits and switched to ${pendingSwitchOrgId}.`);
+                        else if (res.error) setImportError(res.error);
+                      }}
+                      className="rounded border border-red-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-red-900 hover:bg-red-50 disabled:opacity-60"
+                    >
+                      Discard &amp; Switch
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingSwitchOrgId(null)}
+                      className="rounded border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>

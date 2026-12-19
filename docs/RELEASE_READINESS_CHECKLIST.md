@@ -1,57 +1,77 @@
-# Production Readiness & Definition of Done Checklist
+# Release Readiness & Stage F Sign-Off Checklist
 
-**Application:** Definite Weight — Survey Intelligence Engine
-**Regulatory Reference:** EASA Easy Access Rules for Air Operations, Revision 24 (March 2026) — AMC2 / GM2 / GM3 CAT.POL.MAB.100(e)
-**Note:** This software generates traceable survey evidence. It does **not** claim official EASA approval, certification, or GDPR compliance.
+**Application:** Definite Weight — Survey Intelligence Engine  
+**Baseline Date:** 2026-12-19  
+**Regulatory Reference:** EASA Easy Access Rules for Air Operations, Revision 24 (March 2026) — AMC2 / GM2 / GM3 CAT.POL.MAB.100(e)  
+**Important Notice:** This software produces traceable survey evidence and calculations. It does **not** claim official EASA approval, certification, GDPR compliance, live Supabase verification, or physical Smart Station hardware validation.
 
-## Definition of Done Matrix (Part 12)
+---
 
-| # | Requirement | Status | Verification Evidence |
+## Stage F Summary (F0–F7)
+
+| Stage | Scope | Status |
+|---|---|---|
+| **F0** | Baseline backup (`.aistudio/backups/stage_f0_baseline.tar.gz`) & code audit | **DONE** |
+| **F1** | Atomic organisation isolation, empty-org gating, stale-response drop & unsaved-switch protection | **DONE & TESTED** |
+| **F2** | Section-level RBAC, append-only audit triggers, last-admin guard & least-privilege SQL grants (`202612190001`) | **DONE & TESTED** (live DB execution BLOCKED) |
+| **F3** | Independent all-adult, male, female, and checked-baggage GM2 relative accuracy + ratio-weighted all-adult mean | **DONE & TESTED** |
+| **F4** | Seat-capacity rules (`<10` to `≥40`), 100-flight / 84% alternative-ratio evidence, paired weighing units & load-dependent equipment compliance | **DONE & TESTED** |
+| **F5** | Single-flight cookie refresh, provider session revocation, expiry cleanup, per-station hashed registry auth, org-scoped telemetry/SSE & dead-letter retry | **DONE & TESTED** (live DB/hardware BLOCKED) |
+| **F6** | Benchmarks (`2k / 10k / 50k`), per-survey incremental memoisation, lazy route splitting (**-62%** initial JS), `import.meta.dirname` cleanup & 12-entity normalisation plan | **DONE & MEASURED** |
+| **F7** | Frozen install, full test suite, TypeScript lint, prod builds, prod smoke test (>256 KB payload), 10-page browser regression & updated release docs | **DONE** |
+
+---
+
+## Verification & Release Matrix
+
+| # | Requirement | Status | Evidence |
 |---|---|---|---|
-| 1 | Original application remains functional | PASS | All 10 pages preserved; Phase 2 browser check on Overview, Settings, Sampling Planner, Statistical Analysis & Data Collection passed with 0 console errors |
-| 2 | Existing surveys & measurements preserved | PASS | `engine.test.ts` migration & seed tests pass; `useAppStore()` API remains fully compatible |
-| 3 | Demo and production modes clearly separated | PASS | `DEMO Local` badge, HttpOnly cookie auth proxy (`/api/auth/*`), zero manual `localStorage` tokens, zero silent demo fallback in `workspaceRepository.ts` |
-| 4 | Production data centrally persisted | READY (awaiting live Supabase secrets) | `AppProvider` connected to `createWorkspaceRepository`; `202612180001` & `202612180002_phase2_security_hardening.sql` verified via unit/contract tests; live Supabase E2E pending env vars |
-| 5 | Authenticated users access authorised org workspace | READY (awaiting live Supabase secrets) | `/api/auth/login`, `/refresh`, `/logout`, `/session`, `/api/organisations` use `HttpOnly; Secure; SameSite=None; Partitioned` cookies + `requireSameOrigin`; two-user collaboration & 3rd-user `403` tested in-memory |
-| 6 | Role permissions enforced server-side | PASS | `validateWorkspaceWritePermissions()` enforces section-level RBAC (blocks Data Collector from org/settings/users/surveys/devices/reports); direct `INSERT`/`UPDATE` policies dropped in SQL |
-| 7 | Stale revisions cannot overwrite newer data | PASS | Hardened `save_workspace_snapshot_optimistic` RPC checks `auth.uid()` & `p_updated_by`, revokes `PUBLIC`/`anon`, returns `HTTP 409` on conflict |
-| 8 | Legacy data migrated safely | PASS | Explicit confirmation UI in Settings (with counts & optional overwrite toggle); read-only local backup preserved; SHA-256 verification |
-| 9 | Regulatory statistical calculations testable | PASS | `regulatory.test.ts`: manual GM2 `er = (1.96×s×100)/(√n×mean)`, immutable EASA constants (`valid: false` on violation), AMC2 80/20 & 50/50 vs GM3 ≥100-flight 84% rule |
-| 10 | Infant paired weighing & sampling metadata | PASS | Connected into Data Collection entry form, Record Inspector modal, table badges, and persistence (`weighingUnitType`, `pairedInfantCount`, `occupiesOwnSeat`, `selectionMethod`, `selectionProbability`, `samplingStratum`, `samplingEligible`, `selectionOutcome`, `aPrioriProvenance`) |
-| 11 | Equipment validation explicit | PASS | `eligibility.ts` & `dataQuality.ts` evaluate `evaluateDeviceRegulatoryCompliance()` at actual measurement load/date; non-compliant passenger readings excluded from `surveyEligible` while preserving raw record |
-| 12 | Sampling limitations disclosed | PASS | Descriptive Student's *t* CI, EASA GM2 `er`, and unadjusted flight-cluster limitation distinguished in Statistical Analysis, Sampling Planner, reports, and PDF exports |
-| 13 | Station telemetry persistent | READY (awaiting live Supabase secrets) | Multi-tenant `TelemetryPersistenceQueue` with retries, deduplication, failure counters (`/api/health`, `/api/stations/readiness`), and startup `restorePersistedEvent()` replay |
-| 14 | Production startup & >256 KB payloads | PASS | Route-scoped Express JSON parser (`2mb` for `/api/workspace*`, `256kb` elsewhere); prod smoke test confirmed `/api/health` 200, `/api/workspace` 503 (320 KB payload — no `413`), `/settings` 200, `/api/unknown` 404 |
-| 15 | Existing and new automated tests pass | PASS | `bun install --frozen-lockfile`, `tsc --noEmit`, `compile_applet`, `npm test` (63/63 passed), `npm run build` (`dist/` + `dist-server/server.mjs`) |
-| 16 | No secrets in frontend code or source control | PASS | Zero access tokens in `localStorage` or JSON auth responses; `.env*` gitignored except `.env.example` |
-| 17 | No fake claims of approval or live hardware | PASS | Live Supabase & physical Smart Station hardware E2E explicitly marked pending server secrets |
+| 1 | Frozen-lockfile install reproducible | **PASS** | `bun install --frozen-lockfile` exited `0` |
+| 2 | Automated test suite | **PASS** | `bun run test` → **86 / 86 passed, 0 failed** (`2.39 s`) |
+| 3 | TypeScript validation | **PASS** | `bun run lint` (`tsc --noEmit`) → **0 errors** |
+| 4 | Production frontend & backend builds | **PASS** | `bun run build` → `dist/` (`796 ms`, main chunk `744 kB` / `209 kB` gzip) + `dist-server/server.mjs` (`19 ms`) |
+| 5 | Production server smoke test | **PASS** | `/api/health` `200`, `/api/storage/status` `200`, `/api/stations/readiness` `200`, `/api/v1/health` `200`, `/settings` `200`, `/api/unknown-route` `404` |
+| 6 | Route-scoped payload handling | **PASS** | `320 KB` `PUT /api/workspace` → `503` (accepted by `2 MB` parser); `320 KB` `POST /api/v1/stations/measurements` → `413` (`256 KB` cap enforced) |
+| 7 | Headless browser regression (all 10 pages) | **PASS** | Overview, Survey Projects, Sampling Planner, Data Collection, Smart Station, Data Quality, Statistical Analysis, Compliance & Evidence, Reports & Settings rendered with **0 console errors, 0 warnings** |
+| 8 | Zero tokens in `localStorage` | **PASS** | Browser check confirmed `localStorage` contains only `definite_weight_workspace_v2` (0 auth/JWT/session keys) |
+| 9 | Organisation isolation & workspace switching | **PASS** | Stage F1 tests (`A→B`, empty org, rapid switch, failed load, cross-org rejection, `save_first`) |
+| 10 | Database RBAC, audit immutability & last-admin guard | **PASS** (local/SQL static) | Stage F2 adversarial tests + SQL migration checks (`202612190001_stage_f2_rbac_and_audit_hardening.sql`) |
+| 11 | GM2 relative accuracy & ratio-weighted mean | **PASS** | Stage F3/F4 tests: all-adult, male, female, baggage `er`, AMC2 `80/20` & `50/50`, GM3 `≥100`-flight / `84%` rule |
+| 12 | Session refresh, logout revocation & expiry cleanup | **PASS** | Stage F5 tests: single-flight refresh on concurrent `401`, no retry loop on failure, provider logout call, cookies cleared (`Max-Age=0`) |
+| 13 | Multi-org Smart Station telemetry & dead-letter retry | **PASS** (local/mocked) | Per-station SHA-256 registry auth, `403` cross-org spoof block, `409` duplicate reporting, org-scoped `/api/stations/events` & `/api/stations/dead-letter`, restart replay |
+| 14 | Performance measured & optimised | **PASS** | See `docs/DATABASE_NORMALIZATION_PATH.md` (`2k`: `110 ms` / `2.45 MB`; `10k`: `319 ms` / `8.71 MB`; `50k`: `1,314 ms` / `38.84 MB`) |
+| 15 | **Live Supabase E2E (RLS, RPC, Auth, real 2-org users)** | **BLOCKED** | Server Secrets `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` not configured in this environment |
+| 16 | **Physical Smart Station hardware integration** | **BLOCKED** | No physical scale/scanner hardware connected; UI remains explicitly labelled **Simulator Mode (Mode A / `1.4.2-sim`)** |
 
-## Deployment & Rollback Runbook
+---
 
-### Build & Start (Reproducible Bun Lockfile)
-```bash
-bun install --frozen-lockfile
-npm run lint
-npm test
-npm run build
-NODE_ENV=production PORT=3000 npm start
-```
-*(Note: repository tracks `bun.lock`; no `package-lock.json` is committed.)*
+## SQL Migrations (Order of Application)
+1. `supabase/migrations/202612180001_initial_schema.sql`
+2. `supabase/migrations/202612180002_phase2_security_hardening.sql`
+3. `supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql`
 
-### Required Production Environment Variables
-- `SUPABASE_URL` (HTTPS origin only)
+*(No new SQL migrations were required for Stages F3–F7.)*
+
+---
+
+## Required Production Configuration
+- `SUPABASE_URL` (HTTPS origin)
 - `SUPABASE_ANON_KEY`
-- `SUPABASE_SERVICE_ROLE_KEY` (server-side only, required for background telemetry persistence)
-- `TELEMETRY_ORGANISATION_ID` (optional fallback for unscoped legacy stations; multi-tenant stations carry `organisationId`)
-- `SMART_STATION_INGEST_API_KEY` (minimum 16 characters, server-side only)
-- Optional frontend build vars: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (never put service-role key in `VITE_*`)
+- `SUPABASE_SERVICE_ROLE_KEY` *(server-side only; required for background telemetry persistence & restart recovery)*
+- `SMART_STATION_INGEST_API_KEY` *(min 16 chars; legacy single-key fallback when registry is empty)*
+- `SMART_STATION_REGISTRY_JSON` *(recommended for multi-tenant deployments: `{ "<stationId>": { "organisationId": "<orgId>", "apiKey": "<secret>" } }`)*
+- `TELEMETRY_ORGANISATION_ID` *(optional fallback for single-org legacy deployments)*
 
-### Health Checks
-- `GET /api/health` → `200 { ok: true, status: "healthy", storageMode, inboundGatewayArmed }`
-- `GET /api/storage/status` → `200` non-secret configuration report
-- `GET /api/v1/health` → `200` station gateway health
+---
 
-### Rollback
-- **Application code:** Restore `/tmp/definite-weight-baseline.tar.gz` (or revert Git commit) and rebuild.
-- **Browser workspace:** Restore downloaded JSON backup via Settings → **Restore Backup JSON**.
-- **Database:** Follow Supabase PITR backup restore; snapshot revisions are preserved monotonically.
+## Known Limitations & Recommended Next Steps
+1. **Live Supabase Verification:** Provision a staging Supabase project, apply migrations `202612180001` → `202612190001`, configure server Secrets, and execute live RLS/RPC/Auth tests with two separate organisations and all 5 roles.
+2. **Relational Normalisation (High-Volume Scaling):** Snapshot payloads reach `2.45 MB` at `2,000` measurements (exceeding the current `2 MB` JSON route limit). Follow the phased 12-table migration plan in `docs/DATABASE_NORMALIZATION_PATH.md` before concurrent multi-gate airline operations.
+3. **Physical Hardware Acceptance:** Validate a real gate weighing platform and BCBP scanner against `/api/v1/stations/*` using per-station credentials in `SMART_STATION_REGISTRY_JSON`.
+4. **Regulatory & Privacy Sign-Off:** Obtain formal airline Quality/Compliance review (EASA competent authority procedures, GDPR lawful basis, DPIA, and processor agreements) prior to collecting real passenger data.
+5. **Reproducible Builds:** Use `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run build`, and `NODE_ENV=production PORT=3000 npm start`.
+
+## Rollback Runbook
+- **Application code:** Restore `.aistudio/backups/stage_f0_baseline.tar.gz` (or revert Git commit) and rebuild.
+- **Browser demo workspace:** Restore exported backup JSON via **Settings → Restore Backup JSON**.
+- **Cloud database:** Restore from Supabase PITR backup; `workspace_snapshots.revision` and `audit_events` remain monotonic/append-only.

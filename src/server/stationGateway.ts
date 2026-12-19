@@ -147,8 +147,50 @@ export interface InboundIngestResult {
   idempotencyKey?: string;
   measurementId?: string;
   eventSeq?: number;
+  organisationId?: string;
+  persistenceStatus?: 'persisted' | 'queued' | 'duplicate' | 'unscoped_rejected' | 'disabled';
   errors?: string[];
   discardedPiiFields?: string[];
+}
+
+export interface TrustedStationRegistration {
+  stationId: string;
+  organisationId: string;
+  apiKeyHash?: Buffer;
+}
+
+/**
+ * Parses optional server-side SMART_STATION_REGISTRY_JSON env mapping:
+ * { "STATION-01": { "organisationId": "org-a", "apiKey": "min-16-char-secret" } }
+ * Uses SHA-256 hashes in memory so raw secrets are not retained on station entries.
+ */
+export function parseStationRegistryEnv(
+  rawJson: string | undefined
+): TrustedStationRegistration[] {
+  if (!rawJson || !rawJson.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return [];
+    const results: TrustedStationRegistration[] = [];
+    for (const [stationId, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      const safeId = stationId.trim();
+      if (!safeId || !/^[A-Za-z0-9._:-]+$/.test(safeId)) continue;
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      const orgId = typeof obj.organisationId === 'string' ? obj.organisationId.trim() : '';
+      if (!orgId) continue;
+      const rawKey = typeof obj.apiKey === 'string' ? obj.apiKey.trim() : '';
+      const validKey = isConfiguredSecret(rawKey) && rawKey.length >= MIN_SECRET_LENGTH;
+      results.push({
+        stationId: safeId,
+        organisationId: orgId,
+        apiKeyHash: validKey ? sha256Buffer(rawKey) : undefined,
+      });
+    }
+    return results;
+  } catch {
+    return [];
+  }
 }
 
 export interface UpstreamPullResult {
@@ -666,6 +708,7 @@ export class StationGatewayStore {
   private readonly events: GatewayTelemetryEvent[] = [];
   private readonly idempotencyKeys = new Set<string>();
   private readonly registeredStations = new Map<string, Record<string, unknown>>();
+  private readonly trustedStations = new Map<string, TrustedStationRegistration>();
   private readonly subscribers = new Set<(event: GatewayTelemetryEvent) => void>();
   private lastProbe: UpstreamProbeResult | null = null;
 
@@ -714,12 +757,105 @@ export class StationGatewayStore {
     };
   }
 
-  getEventsSince(sinceSeq: number): GatewayTelemetryEvent[] {
+  registerTrustedStation(reg: TrustedStationRegistration): void {
+    const safeId = reg.stationId.trim();
+    const safeOrg = reg.organisationId.trim();
+    if (!safeId || !safeOrg) return;
+    this.trustedStations.set(safeId, {
+      stationId: safeId,
+      organisationId: safeOrg,
+      apiKeyHash: reg.apiKeyHash,
+    });
+  }
+
+  hasTrustedRegistry(): boolean {
+    return this.trustedStations.size > 0;
+  }
+
+  getTrustedStation(stationId: string): TrustedStationRegistration | null {
+    return this.trustedStations.get(stationId.trim()) || null;
+  }
+
+  listTrustedOrganisationIds(): string[] {
+    const orgs = new Set<string>();
+    for (const reg of this.trustedStations.values()) {
+      orgs.add(reg.organisationId);
+    }
+    return Array.from(orgs);
+  }
+
+  /**
+   * Verifies a per-station credential when registered in the trusted station registry.
+   * Returns: 'matched' | 'mismatch' | 'unregistered'
+   */
+  verifyTrustedStationCredential(
+    stationId: string,
+    providedToken: string | null | undefined
+  ): 'matched' | 'mismatch' | 'unregistered' {
+    const trusted = this.trustedStations.get(stationId.trim());
+    if (!trusted || !trusted.apiKeyHash) return 'unregistered';
+    if (!providedToken || !providedToken.trim()) return 'mismatch';
+    const providedHash = sha256Buffer(providedToken.trim());
+    return crypto.timingSafeEqual(providedHash, trusted.apiKeyHash) ? 'matched' : 'mismatch';
+  }
+
+  /**
+   * Resolves the authoritative organisation ID strictly from trusted server-side station registration.
+   * Rejects any client-supplied organisationId that conflicts with the authoritative registration.
+   */
+  resolveAuthoritativeOrganisationId(
+    stationId: string,
+    claimedOrganisationId?: string | null
+  ): { ok: true; organisationId: string | null; source: 'trusted_registry' | 'station_registration' | 'none' } | { ok: false; error: string } {
+    const claimed = (claimedOrganisationId || '').trim();
+    const trusted = this.trustedStations.get(stationId.trim());
+    if (trusted) {
+      if (claimed && claimed !== trusted.organisationId) {
+        return {
+          ok: false,
+          error: `Station organisation mismatch: station '${stationId}' is registered to a different organisation.`,
+        };
+      }
+      return { ok: true, organisationId: trusted.organisationId, source: 'trusted_registry' };
+    }
+    const regOrg = this.getStationOrganisationId(stationId);
+    if (regOrg) {
+      if (claimed && claimed !== regOrg) {
+        return {
+          ok: false,
+          error: `Station organisation mismatch: station '${stationId}' is bound to a different organisation.`,
+        };
+      }
+      return { ok: true, organisationId: regOrg, source: 'station_registration' };
+    }
+    // Never trust an unverified client-supplied orgId when trusted registry is active
+    if (this.trustedStations.size > 0) {
+      return {
+        ok: false,
+        error: `Station '${stationId}' is not registered in the server-side station registry.`,
+      };
+    }
+    return { ok: true, organisationId: claimed || null, source: 'none' };
+  }
+
+  getEventsSince(sinceSeq: number, organisationId?: string): GatewayTelemetryEvent[] {
     const safeSince = Number.isFinite(sinceSeq) && sinceSeq > 0 ? Math.floor(sinceSeq) : 0;
-    return this.events.filter((e) => e.seq > safeSince);
+    const filterOrg = (organisationId || '').trim();
+    return this.events.filter((e) => {
+      if (e.seq <= safeSince) return false;
+      if (!filterOrg) return true;
+      const evtOrg =
+        (typeof e.payload.organisationId === 'string' && e.payload.organisationId.trim()) ||
+        this.getTrustedStation(e.stationId)?.organisationId ||
+        this.getStationOrganisationId(e.stationId) ||
+        '';
+      return evtOrg === filterOrg;
+    });
   }
 
   getStationOrganisationId(stationId: string): string | null {
+    const trusted = this.trustedStations.get(stationId.trim());
+    if (trusted) return trusted.organisationId;
     const reg = this.registeredStations.get(stationId);
     const orgId = reg && typeof reg.organisationId === 'string' ? reg.organisationId.trim() : '';
     return orgId || null;
@@ -824,7 +960,12 @@ export class StationGatewayStore {
     if (!stationId || !/^[A-Za-z0-9._:-]+$/.test(stationId)) {
       return { httpStatus: 422, body: { error: 'Valid stationId is required.' } };
     }
-    const orgId = clampString(clean.organisationId, 120);
+    const claimedOrg = clampString(clean.organisationId, 120);
+    const orgCheck = this.resolveAuthoritativeOrganisationId(stationId, claimedOrg);
+    if (!orgCheck.ok) {
+      return { httpStatus: 403, body: { error: orgCheck.error } };
+    }
+    const orgId = orgCheck.organisationId || '';
     const record: Record<string, unknown> = {
       stationId,
       ...(orgId ? { organisationId: orgId } : {}),
@@ -840,7 +981,13 @@ export class StationGatewayStore {
     const evt = this.pushEvent('register', stationId, 'inbound_hardware', record, nowIso);
     return {
       httpStatus: 201,
-      body: { status: 'registered', stationId, httpStatus: 201, eventSeq: evt.seq },
+      body: {
+        status: 'registered',
+        stationId,
+        ...(orgId ? { organisationId: orgId } : {}),
+        httpStatus: 201,
+        eventSeq: evt.seq,
+      },
     };
   }
 
@@ -857,7 +1004,14 @@ export class StationGatewayStore {
       return { httpStatus: 422, body: { error: 'Valid stationId is required.' } };
     }
     const zeroOffset = Number(clean.zeroOffsetKg);
-    const orgId = clampString(clean.organisationId, 120) || this.getStationOrganisationId(stationId) || undefined;
+    const orgCheck = this.resolveAuthoritativeOrganisationId(
+      stationId,
+      clampString(clean.organisationId, 120)
+    );
+    if (!orgCheck.ok) {
+      return { httpStatus: 403, body: { error: orgCheck.error } };
+    }
+    const orgId = orgCheck.organisationId || undefined;
     const payload: Record<string, unknown> = {
       stationId,
       ...(orgId ? { organisationId: orgId } : {}),
@@ -890,7 +1044,14 @@ export class StationGatewayStore {
     }
     const zeroOffset = Number(clean.zeroOffsetKg);
     const pendingQueueCount = Number(clean.pendingQueueCount);
-    const orgId = clampString(clean.organisationId, 120) || this.getStationOrganisationId(stationId) || undefined;
+    const orgCheck = this.resolveAuthoritativeOrganisationId(
+      stationId,
+      clampString(clean.organisationId, 120)
+    );
+    if (!orgCheck.ok) {
+      return { httpStatus: 403, body: { error: orgCheck.error } };
+    }
+    const orgId = orgCheck.organisationId || undefined;
     const payload: Record<string, unknown> = {
       stationId,
       ...(orgId ? { organisationId: orgId } : {}),
@@ -928,7 +1089,27 @@ export class StationGatewayStore {
     }
 
     const { measurement } = validated;
-    if (this.idempotencyKeys.has(measurement.idempotencyKey)) {
+    const claimedOrg =
+      isPlainObject(rawBody) && typeof rawBody.organisationId === 'string'
+        ? rawBody.organisationId.trim()
+        : '';
+    const orgCheck = this.resolveAuthoritativeOrganisationId(measurement.stationId, claimedOrg);
+    if (!orgCheck.ok) {
+      return {
+        httpStatus: 403,
+        outcome: 'Rejected',
+        duplicate: false,
+        message: orgCheck.error,
+        idempotencyKey: measurement.idempotencyKey,
+        measurementId: measurement.measurementId,
+        errors: [orgCheck.error],
+      };
+    }
+
+    const orgScopedKey = orgCheck.organisationId
+      ? `${orgCheck.organisationId}::${measurement.idempotencyKey}`
+      : measurement.idempotencyKey;
+    if (this.idempotencyKeys.has(orgScopedKey) || this.idempotencyKeys.has(measurement.idempotencyKey)) {
       return {
         httpStatus: 409,
         outcome: 'Duplicate',
@@ -936,15 +1117,21 @@ export class StationGatewayStore {
         message: `Duplicate idempotency key "${measurement.idempotencyKey}" ignored.`,
         idempotencyKey: measurement.idempotencyKey,
         measurementId: measurement.measurementId,
+        organisationId: orgCheck.organisationId || undefined,
+        persistenceStatus: 'duplicate',
       };
     }
 
-    this.rememberIdempotencyKey(measurement.idempotencyKey);
+    this.rememberIdempotencyKey(orgScopedKey);
+    const evtPayload: Record<string, unknown> = {
+      ...(measurement as unknown as Record<string, unknown>),
+      ...(orgCheck.organisationId ? { organisationId: orgCheck.organisationId } : {}),
+    };
     const evt = this.pushEvent(
       'measurement',
       measurement.stationId,
       source,
-      measurement as unknown as Record<string, unknown>,
+      evtPayload,
       nowIso
     );
 
@@ -956,6 +1143,7 @@ export class StationGatewayStore {
       idempotencyKey: measurement.idempotencyKey,
       measurementId: measurement.measurementId,
       eventSeq: evt.seq,
+      organisationId: orgCheck.organisationId || undefined,
       discardedPiiFields:
         measurement.discardedPiiFields.length > 0 ? measurement.discardedPiiFields : undefined,
     };

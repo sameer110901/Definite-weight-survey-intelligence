@@ -63,18 +63,66 @@ function stableJson(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`;
 }
 
+function preservesExistingById(
+  existing: unknown,
+  next: unknown,
+  requireExactMatch = true
+): boolean {
+  if (!Array.isArray(existing)) return true;
+  if (!Array.isArray(next)) return existing.length === 0;
+  const nextById = new Map<string, unknown>();
+  for (const item of next) {
+    if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+      nextById.set((item as { id: string }).id, item);
+    }
+  }
+  for (const prevItem of existing) {
+    if (!prevItem || typeof prevItem !== 'object') continue;
+    const prevId = (prevItem as { id?: unknown }).id;
+    if (typeof prevId !== 'string' || !prevId) continue;
+    if (!nextById.has(prevId)) return false;
+    if (requireExactMatch && stableJson(nextById.get(prevId)) !== stableJson(prevItem)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
- * Enforces section-level RBAC on workspace snapshot writes so lower-privilege roles
- * (e.g., Data Collector) cannot overwrite organisation settings, users, or unrelated records.
+ * Enforces section-level RBAC on workspace snapshot writes identically to the PostgreSQL
+ * `public.validate_workspace_section_permissions()` function so neither Express callers nor
+ * direct RPC callers can bypass organisation isolation, role limits, or append-only audit history.
  */
 export function validateWorkspaceWritePermissions(
   role: ServerUserRole,
   existingPayload: unknown,
-  nextPayload: unknown
+  nextPayload: unknown,
+  expectedOrganisationId?: string
 ): { allowed: true } | { allowed: false; forbiddenSections: string[]; error: string } {
-  if (role === 'Administrator') {
-    return { allowed: true };
+  if (!nextPayload || typeof nextPayload !== 'object' || Array.isArray(nextPayload)) {
+    return {
+      allowed: false,
+      forbiddenSections: ['payload'],
+      error: 'Workspace payload must be an object.',
+    };
   }
+
+  const next = nextPayload as Record<string, unknown>;
+  const nextOrg = next.organisation as { id?: unknown } | undefined;
+  if (
+    expectedOrganisationId &&
+    nextOrg &&
+    typeof nextOrg.id === 'string' &&
+    nextOrg.id.trim().length > 0 &&
+    nextOrg.id.trim() !== expectedOrganisationId
+  ) {
+    return {
+      allowed: false,
+      forbiddenSections: ['organisation.id'],
+      error: `Organisation identity mismatch: payload targets '${nextOrg.id.trim()}', expected '${expectedOrganisationId}'.`,
+    };
+  }
+
   if (role === 'Reviewer') {
     return {
       allowed: false,
@@ -84,7 +132,7 @@ export function validateWorkspaceWritePermissions(
   }
   // Initial workspace creation when no snapshot exists yet is only allowed for Administrator / Survey Manager
   if (!existingPayload || typeof existingPayload !== 'object') {
-    if (role === 'Survey Manager') {
+    if (role === 'Administrator' || role === 'Survey Manager') {
       return { allowed: true };
     }
     return {
@@ -93,16 +141,12 @@ export function validateWorkspaceWritePermissions(
       error: `Access denied: role '${role}' cannot initialise a new organisation workspace.`,
     };
   }
-  if (!nextPayload || typeof nextPayload !== 'object') {
-    return {
-      allowed: false,
-      forbiddenSections: ['payload'],
-      error: 'Workspace payload must be an object.',
-    };
+
+  if (role === 'Administrator') {
+    return { allowed: true };
   }
 
   const prev = existingPayload as Record<string, unknown>;
-  const next = nextPayload as Record<string, unknown>;
   const forbidden: string[] = [];
 
   const checkUnchanged = (keys: string[]) => {
@@ -116,17 +160,20 @@ export function validateWorkspaceWritePermissions(
   // Non-administrators may never modify organisation metadata, user accounts, or system settings
   checkUnchanged(['organisation', 'users', 'settings', 'stationIntegrationSettings']);
 
+  // Append-only auditEvents for all non-administrators
+  if (!preservesExistingById(prev.auditEvents, next.auditEvents, true)) {
+    forbidden.push('auditEvents (mutation/deletion)');
+  }
+
   if (role === 'Data Analyst') {
-    checkUnchanged(['devices', 'calibrationRecords']);
-    const prevSurveyIds = Array.isArray(prev.surveys)
-      ? (prev.surveys as { id?: string }[]).map((s) => s?.id).filter(Boolean)
-      : [];
-    const nextSurveyIds = new Set(
-      Array.isArray(next.surveys)
-        ? (next.surveys as { id?: string }[]).map((s) => s?.id).filter(Boolean)
-        : []
-    );
-    if (prevSurveyIds.some((id) => !nextSurveyIds.has(id))) {
+    checkUnchanged([
+      'passengerMeasurements',
+      'baggageMeasurements',
+      'devices',
+      'calibrationRecords',
+      'smartStations',
+    ]);
+    if (!preservesExistingById(prev.surveys, next.surveys, false)) {
       forbidden.push('surveys (deletion)');
     }
   }
@@ -142,6 +189,12 @@ export function validateWorkspaceWritePermissions(
       'issueOverrides',
       'representativenessReviews',
     ]);
+    if (!preservesExistingById(prev.passengerMeasurements, next.passengerMeasurements, true)) {
+      forbidden.push('passengerMeasurements (overwrite/deletion)');
+    }
+    if (!preservesExistingById(prev.baggageMeasurements, next.baggageMeasurements, true)) {
+      forbidden.push('baggageMeasurements (overwrite/deletion)');
+    }
   }
 
   if (forbidden.length > 0) {
@@ -154,6 +207,103 @@ export function validateWorkspaceWritePermissions(
   return { allowed: true };
 }
 
+export interface AuditEventInput {
+  organisationId: string;
+  actorId?: string | null;
+  actorRole?: string | null;
+  action: string;
+  entityType: string;
+  entityId: string;
+  correctionOfEventId?: string | null;
+  correctionReason?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Validates and normalises an append-only audit event using verified session identity
+ * and active organisation membership role. Rejects actor/role impersonation and enforces
+ * server-side UTC timestamps and correction references.
+ */
+export function validateAuditEventAppend(
+  verifiedUserId: string,
+  verifiedActiveRole: ServerUserRole,
+  verifiedOrganisationId: string,
+  input: AuditEventInput
+):
+  | {
+      ok: true;
+      event: {
+        organisationId: string;
+        actorId: string;
+        actorRole: ServerUserRole;
+        action: string;
+        entityType: string;
+        entityId: string;
+        occurredAt: string;
+        correctionOfEventId: string | null;
+        correctionReason: string | null;
+        metadata: Record<string, unknown>;
+      };
+    }
+  | { ok: false; status: number; error: string } {
+  if (!verifiedUserId || !verifiedOrganisationId) {
+    return { ok: false, status: 401, error: 'Verified session and organisation identity required.' };
+  }
+  if (input.organisationId !== verifiedOrganisationId) {
+    return { ok: false, status: 403, error: 'Cross-organisation audit event rejected.' };
+  }
+  if (input.actorId && input.actorId !== verifiedUserId) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Audit actor impersonation blocked: actorId must match the authenticated user.',
+    };
+  }
+  if (input.actorRole && input.actorRole !== verifiedActiveRole) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Audit role spoofing blocked: actorRole must match active organisation membership.',
+    };
+  }
+  if (!input.action?.trim() || !input.entityType?.trim() || !input.entityId?.trim()) {
+    return { ok: false, status: 400, error: 'action, entityType, and entityId are required.' };
+  }
+  const isCorrection = /(correct|amend|edit|override)/i.test(input.action);
+  const correctionOf = input.correctionOfEventId?.trim() || null;
+  const correctionReason = input.correctionReason?.trim() || null;
+  if (isCorrection && (!correctionOf || !correctionReason)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Correction/amendment audit events must include correctionOfEventId and correctionReason.',
+    };
+  }
+  return {
+    ok: true,
+    event: {
+      organisationId: verifiedOrganisationId,
+      actorId: verifiedUserId,
+      actorRole: verifiedActiveRole,
+      action: input.action.trim(),
+      entityType: input.entityType.trim(),
+      entityId: input.entityId.trim(),
+      occurredAt: new Date().toISOString(),
+      correctionOfEventId: correctionOf,
+      correctionReason,
+      metadata: input.metadata ?? {},
+    },
+  };
+}
+
+export interface TelemetryDeadLetterEntry {
+  record: TelemetryPersistenceRecord;
+  dedupeKey: string;
+  attempts: number;
+  lastError: string;
+  failedAt: string;
+}
+
 export interface TelemetryPersistenceStatus {
   enabled: boolean;
   persistedCount: number;
@@ -161,20 +311,24 @@ export interface TelemetryPersistenceStatus {
   failedCount: number;
   pendingCount: number;
   retriedCount: number;
+  deadLetterCount: number;
   lastError: string | null;
   lastSuccessAt: string | null;
 }
 
 /**
  * Bounded retry queue for persisting Smart Station telemetry events without silent drops.
- * Uses exponential backoff and exposes explicit failure/pending telemetry counters.
+ * Uses exponential backoff, preserves failed records in an observable dead-letter queue,
+ * and supports explicit retry for recovery after transient outages.
  */
 export class TelemetryPersistenceQueue {
   private readonly persistFn: (record: TelemetryPersistenceRecord) => Promise<{ ok: boolean; duplicate?: boolean } | unknown>;
   private readonly maxRetries: number;
   private readonly baseDelayMs: number;
   private readonly maxPending: number;
+  private readonly maxDeadLetters: number;
   private readonly seenKeys = new Set<string>();
+  private readonly deadLetters: TelemetryDeadLetterEntry[] = [];
   private persistedCount = 0;
   private duplicateCount = 0;
   private failedCount = 0;
@@ -185,25 +339,51 @@ export class TelemetryPersistenceQueue {
 
   constructor(
     persistFn: (record: TelemetryPersistenceRecord) => Promise<{ ok: boolean; duplicate?: boolean } | unknown>,
-    options: { maxRetries?: number; baseDelayMs?: number; maxPending?: number } = {}
+    options: { maxRetries?: number; baseDelayMs?: number; maxPending?: number; maxDeadLetters?: number } = {}
   ) {
     this.persistFn = persistFn;
     this.maxRetries = options.maxRetries ?? 3;
     this.baseDelayMs = options.baseDelayMs ?? 150;
     this.maxPending = options.maxPending ?? 250;
+    this.maxDeadLetters = options.maxDeadLetters ?? 200;
+  }
+
+  private buildDedupeKey(record: TelemetryPersistenceRecord): string {
+    return record.idempotencyKey
+      ? `${record.organisationId}::${record.idempotencyKey}`
+      : `${record.organisationId}::${record.stationId}::${record.eventType}::${record.seq}`;
+  }
+
+  private pushDeadLetter(record: TelemetryPersistenceRecord, dedupeKey: string, attempts: number, lastError: string): void {
+    const existingIdx = this.deadLetters.findIndex((d) => d.dedupeKey === dedupeKey);
+    const entry: TelemetryDeadLetterEntry = {
+      record,
+      dedupeKey,
+      attempts,
+      lastError,
+      failedAt: new Date().toISOString(),
+    };
+    if (existingIdx >= 0) {
+      this.deadLetters[existingIdx] = entry;
+    } else {
+      this.deadLetters.push(entry);
+      if (this.deadLetters.length > this.maxDeadLetters) {
+        this.deadLetters.shift();
+      }
+    }
   }
 
   enqueue(record: TelemetryPersistenceRecord): Promise<{ ok: boolean; duplicate: boolean; attempts: number }> {
-    const dedupeKey = record.idempotencyKey
-      ? `${record.organisationId}::${record.idempotencyKey}`
-      : `${record.organisationId}::${record.stationId}::${record.eventType}::${record.seq}`;
+    const dedupeKey = this.buildDedupeKey(record);
     if (this.seenKeys.has(dedupeKey)) {
       this.duplicateCount += 1;
       return Promise.resolve({ ok: true, duplicate: true, attempts: 0 });
     }
     if (this.pendingCount >= this.maxPending) {
       this.failedCount += 1;
-      this.lastError = `Telemetry persistence queue full (${this.maxPending} pending).`;
+      const errMsg = `Telemetry persistence queue full (${this.maxPending} pending).`;
+      this.lastError = errMsg;
+      this.pushDeadLetter(record, dedupeKey, 0, errMsg);
       return Promise.resolve({ ok: false, duplicate: false, attempts: 0 });
     }
     this.seenKeys.add(dedupeKey);
@@ -235,14 +415,18 @@ export class TelemetryPersistenceQueue {
           } else {
             this.persistedCount += 1;
           }
+          // Remove from dead-letter list if a previously failed event succeeded on retry
+          const dlIdx = this.deadLetters.findIndex((d) => d.dedupeKey === dedupeKey);
+          if (dlIdx >= 0) this.deadLetters.splice(dlIdx, 1);
           this.lastSuccessAt = new Date().toISOString();
           return { ok: true, duplicate, attempts: attempt };
         } catch (err) {
-          this.lastError = err instanceof Error ? err.message : 'Telemetry persistence failed.';
+          const errMsg = err instanceof Error ? err.message : 'Telemetry persistence failed.';
+          this.lastError = errMsg;
           if (attempt > this.maxRetries) {
             this.failedCount += 1;
-            // Allow future re-delivery of the same event if upstream retries later
             this.seenKeys.delete(dedupeKey);
+            this.pushDeadLetter(record, dedupeKey, attempt, errMsg);
             return { ok: false, duplicate: false, attempts: attempt };
           }
           this.retriedCount += 1;
@@ -256,6 +440,57 @@ export class TelemetryPersistenceQueue {
     }
   }
 
+  getDeadLetterEvents(organisationId?: string): Array<{
+    organisationId: string;
+    stationId: string;
+    eventType: TelemetryPersistenceRecord['eventType'];
+    seq: number;
+    idempotencyKey: string | null;
+    recordedAt: string;
+    attempts: number;
+    lastError: string;
+    failedAt: string;
+  }> {
+    const filtered = organisationId
+      ? this.deadLetters.filter((d) => d.record.organisationId === organisationId)
+      : this.deadLetters;
+    return filtered.map((d) => ({
+      organisationId: d.record.organisationId,
+      stationId: d.record.stationId,
+      eventType: d.record.eventType,
+      seq: d.record.seq,
+      idempotencyKey: d.record.idempotencyKey ?? null,
+      recordedAt: d.record.recordedAt,
+      attempts: d.attempts,
+      lastError: d.lastError,
+      failedAt: d.failedAt,
+    }));
+  }
+
+  async retryDeadLetterEvents(organisationId?: string): Promise<{
+    attempted: number;
+    succeeded: number;
+    duplicates: number;
+    failed: number;
+  }> {
+    const targets = this.deadLetters
+      .filter((d) => !organisationId || d.record.organisationId === organisationId)
+      .map((d) => d.record);
+    let succeeded = 0;
+    let duplicates = 0;
+    let failed = 0;
+    for (const rec of targets) {
+      const res = await this.enqueue(rec);
+      if (res.ok) {
+        if (res.duplicate) duplicates += 1;
+        else succeeded += 1;
+      } else {
+        failed += 1;
+      }
+    }
+    return { attempted: targets.length, succeeded, duplicates, failed };
+  }
+
   getStatus(): TelemetryPersistenceStatus {
     return {
       enabled: true,
@@ -264,6 +499,7 @@ export class TelemetryPersistenceQueue {
       failedCount: this.failedCount,
       pendingCount: this.pendingCount,
       retriedCount: this.retriedCount,
+      deadLetterCount: this.deadLetters.length,
       lastError: this.lastError,
       lastSuccessAt: this.lastSuccessAt,
     };
@@ -594,6 +830,34 @@ export async function refreshSupabaseAccessToken(
     };
   } catch {
     return { ok: false, status: 503, error: 'Authentication provider could not be reached.' };
+  }
+}
+
+export async function revokeSupabaseSession(
+  accessToken: string,
+  config: SupabaseServerConfig,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ ok: boolean }> {
+  if (!config.configured || !config.url || !accessToken.trim()) {
+    return { ok: false };
+  }
+  const apiKey = config.anonKey || config.serviceRoleKey;
+  if (!apiKey) return { ok: false };
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5_000);
+    const res = await fetchImpl(`${config.url}/auth/v1/logout`, {
+      method: 'POST',
+      headers: {
+        apikey: apiKey,
+        Authorization: `Bearer ${accessToken}`,
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+    return { ok: res.ok };
+  } catch {
+    return { ok: false };
   }
 }
 

@@ -1,4 +1,4 @@
-import type { AppState } from '../types/domain';
+import type { AppState, UserRole } from '../types/domain';
 
 export type WorkspaceSyncState =
   | 'connected'
@@ -23,6 +23,8 @@ export interface StorageStatusInfo {
 
 export interface WorkspaceLoadResult {
   ok: boolean;
+  organisationId?: string | null;
+  role?: UserRole | null;
   state: AppState | null;
   revision: number;
   schemaVersion: number;
@@ -74,9 +76,40 @@ export interface WorkspaceRepositoryOptions {
   accessToken?: string | null; // Optional in-memory token for API/tests; browser uses HttpOnly cookies
   useCookieSession?: boolean;
   localStorageKey?: string;
+  onSessionExpired?: () => void;
 }
 
 const DEFAULT_LOCAL_KEY = 'definite_weight_workspace_v2';
+
+// Single-flight cookie session refresh shared across concurrent 401 responses to avoid retry loops
+let inFlightCookieRefresh: Promise<boolean> | null = null;
+
+async function refreshCookieSessionOnce(): Promise<boolean> {
+  if (inFlightCookieRefresh) {
+    return inFlightCookieRefresh;
+  }
+  inFlightCookieRefresh = (async () => {
+    try {
+      const res = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) return false;
+      const body = (await res.json().catch(() => ({}))) as { authenticated?: boolean };
+      return Boolean(body.authenticated);
+    } catch {
+      return false;
+    } finally {
+      inFlightCookieRefresh = null;
+    }
+  })();
+  return inFlightCookieRefresh;
+}
+
+export function __resetRefreshStateForTests(): void {
+  inFlightCookieRefresh = null;
+}
 
 /**
  * Browser-side repository adapter decoupling UI state from persistence backend.
@@ -94,6 +127,24 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       h.Authorization = `Bearer ${options.accessToken}`;
     }
     return h;
+  }
+
+  async function fetchWithSessionRefresh(url: string, init: RequestInit): Promise<Response> {
+    const first = await fetch(url, init);
+    if (first.status !== 401 || !options.useCookieSession || options.accessToken) {
+      return first;
+    }
+    const refreshed = await refreshCookieSessionOnce();
+    if (!refreshed) {
+      options.onSessionExpired?.();
+      return first;
+    }
+    // Retry the original request exactly ONCE after a successful refresh (no loops)
+    const retry = await fetch(url, init);
+    if (retry.status === 401) {
+      options.onSessionExpired?.();
+    }
+    return retry;
   }
 
   return {
@@ -172,7 +223,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
 
     async listOrganisations(): Promise<AuthOrganisationMembership[]> {
       try {
-        const res = await fetch('/api/organisations', {
+        const res = await fetchWithSessionRefresh('/api/organisations', {
           headers: authHeaders(),
           credentials: 'include',
           cache: 'no-store',
@@ -289,7 +340,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       }
 
       try {
-        const res = await fetch(
+        const res = await fetchWithSessionRefresh(
           `/api/workspace?organisationId=${encodeURIComponent(options.organisationId)}`,
           { headers: authHeaders(), credentials: 'include', cache: 'no-store' }
         );
@@ -306,6 +357,8 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
           };
         }
         const data = (await res.json()) as {
+          organisationId?: string;
+          role?: UserRole;
           snapshot: {
             payload: AppState;
             revision: number;
@@ -316,6 +369,8 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         if (!data.snapshot) {
           return {
             ok: true,
+            organisationId: data.organisationId ?? null,
+            role: data.role ?? null,
             state: null,
             revision: 0,
             schemaVersion: 2,
@@ -326,6 +381,8 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         }
         return {
           ok: true,
+          organisationId: data.organisationId ?? null,
+          role: data.role ?? null,
           state: data.snapshot.payload,
           revision: data.snapshot.revision,
           schemaVersion: data.snapshot.schemaVersion,
@@ -373,7 +430,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       }
 
       try {
-        const res = await fetch('/api/workspace', {
+        const res = await fetchWithSessionRefresh('/api/workspace', {
           method: 'PUT',
           headers: authHeaders(),
           credentials: 'include',
@@ -431,7 +488,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         return { ok: false, revision: null, error: 'Authentication required.' };
       }
       try {
-        const res = await fetch(
+        const res = await fetchWithSessionRefresh(
           `/api/workspace/revision?organisationId=${encodeURIComponent(options.organisationId)}`,
           { headers: authHeaders(), credentials: 'include', cache: 'no-store' }
         );
@@ -474,7 +531,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         };
       }
       try {
-        const res = await fetch('/api/workspace/migrate', {
+        const res = await fetchWithSessionRefresh('/api/workspace/migrate', {
           method: 'POST',
           headers: authHeaders(),
           credentials: 'include',

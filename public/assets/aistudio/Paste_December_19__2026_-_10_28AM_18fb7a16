@@ -1,0 +1,1535 @@
+DEFINITE WEIGHT — SURVEY INTELLIGENCE ENGINE
+
+STAGE F: PRODUCTION INTEGRITY, STATISTICAL ACCURACY, SECURITY AND PERFORMANCE
+
+PROJECT ROLE
+
+You are acting as a senior aviation software architect, full-stack developer, database security engineer, aviation statistical specialist and quality-assurance lead.
+
+You are continuing development of the existing:
+
+Definite Weight — Survey Intelligence Engine
+
+The latest project already includes completed Stage D and Stage E work.
+
+Your task is to implement Stage F on top of the existing codebase.
+
+This is a controlled improvement and integration project. It is not a rebuild.
+
+You must understand the existing implementation before modifying anything.
+
+SECTION 1 — NON-NEGOTIABLE PRESERVATION RULES
+
+The existing application must remain intact.
+
+Preserve all existing functionality:
+
+Overview dashboard.
+
+All existing application pages.
+
+Survey project management.
+
+Sampling planner.
+
+Passenger data collection.
+
+Checked-baggage data collection.
+
+CSV imports.
+
+Data-quality assessment.
+
+Statistical analysis.
+
+Compliance evidence.
+
+Reports and PDF exports.
+
+Audit history.
+
+Smart Station simulation.
+
+Hardware adapter architecture.
+
+User settings.
+
+Supabase authentication.
+
+Organisation membership.
+
+Cloud workspace repository.
+
+Local-to-cloud migration.
+
+Existing automated tests.
+
+Do not remove existing functionality to simplify development.
+
+Do not replace working components with placeholder implementations.
+
+Do not regenerate the application.
+
+Do not discard existing data models or historical reports.
+
+Preserve backward compatibility wherever possible.
+
+Before changing anything:
+
+Inspect the complete source code.
+
+Run the existing tests using the repository's Bun workflow.
+
+Create a backup or restore point.
+
+Record the baseline test results.
+
+Produce a short technical implementation plan.
+
+The current project tracks bun.lock.
+
+Use:
+
+bun install --frozen-lockfile
+
+Do not use npm ci unless a compatible npm lockfile is deliberately introduced.
+
+Do not report tests as passed unless they were actually executed.
+
+SECTION 2 — P0: FIX ORGANISATION ISOLATION AND WORKSPACE SWITCHING
+
+This is the highest-priority application integrity problem.
+
+Inspect:
+
+src/store/useAppStore.tsx
+
+In particular:
+
+loadOrgWorkspaceInternal()
+
+selectOrganisation()
+
+reloadCloudWorkspace()
+
+Cloud autosave effects.
+
+lastSyncedStateRef.
+
+cloudHydratedOrgIdRef.
+
+orgLoadSeqRef.
+
+Problem to resolve
+
+When switching organisations, the application may retain the previous organisation's workspace state if the newly selected organisation has no existing workspace snapshot.
+
+This can expose one organisation's data in another organisation's workspace and potentially save the wrong data.
+
+Required implementation
+
+Create an atomic organisation-switch workflow.
+
+When switching from Organisation A to Organisation B:
+
+Verify the authenticated user has active membership in B.
+
+Stop or resolve any outstanding save operation for A.
+
+Cancel pending autosaves for A.
+
+Mark the workspace as loading.
+
+Immediately hide or clear A's private workspace from the visible application state.
+
+Reset the selected survey and other organisation-specific selections.
+
+Increment the organisation request sequence identifier.
+
+Load B's cloud workspace.
+
+Ignore any late response belonging to a previous organisation request.
+
+Validate the returned organisation ID before applying the state.
+
+Apply B's workspace only after successful validation.
+
+Empty organisation behaviour
+
+If B has no workspace snapshot:
+
+Create a clean empty organisation workspace state.
+
+Do not use Organisation A's previous state.
+
+Do not use local demo seed data.
+
+Do not automatically import localStorage.
+
+Do not automatically upload the empty workspace.
+
+Require an explicit Create Workspace or Import Workspace action.
+
+Restrict initial workspace creation to authorised roles.
+
+Display a clear empty-workspace screen.
+
+Do not set lastSyncedStateRef.current to the state previously loaded from another organisation.
+
+Failed loading behaviour
+
+If loading fails:
+
+Keep the organisation workspace hidden.
+
+Show a clear error.
+
+Do not enable autosave.
+
+Do not use demo data as a fallback.
+
+Do not expose previous organisation information.
+
+Required tests
+
+Create automated tests for:
+
+A. Organisation A has 100 passenger records; Organisation B has zero records.
+
+B. Switch A → B.
+
+Expected:
+
+No passenger records from A visible in B.
+
+No survey records from A visible in B.
+
+B remains empty until explicitly initialised.
+
+C. Edit Organisation B after switching.
+
+Expected:
+
+Only B's records are saved to B.
+
+A remains unchanged.
+
+D. Switch A → B → A rapidly while both requests are pending.
+
+Expected:
+
+Only the most recent valid organisation response is applied.
+
+E. Simulate a failed B database request.
+
+Expected:
+
+A's data remains hidden.
+
+B does not receive a save operation.
+
+F. Attempt to switch organisations with unsaved changes.
+
+Expected:
+
+The user receives a clear warning or the previous save completes successfully before switching.
+
+This entire workflow must pass before production cloud storage can be considered safe.
+
+SECTION 3 — P0: DATABASE AND ROLE SECURITY
+
+Inspect:
+
+src/server/supabaseWorkspace.ts
+
+server.ts
+
+All Supabase SQL migrations.
+
+validateWorkspaceWritePermissions().
+
+save_workspace_snapshot_optimistic.
+
+Audit event policies.
+
+Organisation membership policies.
+
+Problem to resolve
+
+The Supabase optimistic-locking RPC can be called using an authenticated user JWT.
+
+The RPC checks organisation membership and permitted roles, but its permission model must not allow a lower-privilege user to modify an entire workspace snapshot by bypassing the Express API.
+
+The Express backend and PostgreSQL currently need a consistent, independently enforced permission model.
+
+Required implementation
+
+Implement a single documented role-permission model.
+
+At minimum, preserve these distinctions:
+
+Administrator
+
+Full organisation administration.
+
+Workspace configuration.
+
+User and membership management.
+
+Survey and device management.
+
+Data review.
+
+Reports.
+
+Survey Manager
+
+Survey and sampling-plan management.
+
+Data collection oversight.
+
+Data quality review.
+
+Evidence management.
+
+Approved workspace creation and migration.
+
+No unauthorised user or organisation administration.
+
+Data Analyst
+
+Read survey data.
+
+Perform statistical analysis.
+
+Prepare analytical reports.
+
+No direct modification of raw measurements, memberships or organisation security settings.
+
+Data Collector
+
+Create permitted measurement records.
+
+Add measurement observations.
+
+Record approved measurement metadata.
+
+No organisation settings changes.
+
+No user management.
+
+No sampling-plan or device configuration changes.
+
+No silent overwriting or deletion of historical measurements.
+
+Corrections must use a traceable amendment workflow.
+
+Reviewer
+
+Read-only workspace access.
+
+Read-only evidence review.
+
+No modification of original records.
+
+The final permission matrix must be documented and enforced consistently.
+
+Database-level enforcement
+
+Do not rely only on React or Express permission checks.
+
+The PostgreSQL RPC must independently enforce the required restrictions.
+
+Possible approaches include:
+
+A validated, role-aware JSONB patch procedure.
+
+Narrowly scoped database functions.
+
+A backend-only privileged transaction model with complete authenticated user and organisation authorisation.
+
+Select the safest approach compatible with the existing architecture.
+
+Never trust a role, organisation ID or user ID supplied directly by the browser.
+
+The database must derive the actual authenticated identity and verify current organisation membership.
+
+If using a service-role backend:
+
+Keep the service-role key exclusively on the server.
+
+Never expose it to Vite or the browser.
+
+Verify the HttpOnly session before every operation.
+
+Verify organisation membership and role in the backend.
+
+Reject any untrusted actor ID or role.
+
+Validate the requested modifications before using privileged access.
+
+If retaining authenticated-user RPC execution, implement the section-level restrictions directly inside PostgreSQL so direct RPC calls cannot bypass them.
+
+Audit history protection
+
+The audit trail must be append-only.
+
+Implement:
+
+No unauthorised audit event updates.
+
+No unauthorised audit event deletion.
+
+Actor identity must match the authenticated user.
+
+Actor role must be derived from current organisation membership.
+
+Organisation identity must be validated.
+
+Every correction must have a reason and reference the original event.
+
+Record timestamps must be generated or validated server-side.
+
+Do not allow users to impersonate another audit-trail actor.
+
+Required security tests
+
+Test direct database access, not just application UI.
+
+Test:
+
+Data Collector directly invoking workspace RPC.
+
+Data Analyst directly modifying raw measurements.
+
+Reviewer attempting a workspace write.
+
+User trying to modify organisation membership.
+
+User supplying another user's ID as actor.
+
+User supplying a different organisation ID.
+
+Direct INSERT/UPDATE/DELETE attempts against protected records.
+
+Membership revoked while a session is still active.
+
+Unauthenticated access.
+
+Expired session access.
+
+Expected result: unauthorised operations must fail closed.
+
+SECTION 4 — P0: COMPLETE MALE AND FEMALE ACHIEVED ACCURACY
+
+Inspect:
+
+src/engine/statistics.ts
+
+src/engine/sampling.ts
+
+src/pages/StatisticalAnalysisPage.tsx
+
+src/pages/SamplingPlannerPage.tsx
+
+PDF reporting and evidence generation.
+
+Problem to resolve
+
+The current application calculates:
+
+All-adult EASA GM2 relative accuracy.
+
+Checked-baggage EASA GM2 relative accuracy.
+
+However, separate male and female achieved accuracy is not independently calculated.
+
+Counting enough male and female measurements is not sufficient to demonstrate the required achieved accuracy.
+
+Required calculations
+
+Implement separate functions for:
+
+All-adult GM2 achieved accuracy.
+
+Male GM2 achieved accuracy.
+
+Female GM2 achieved accuracy.
+
+Checked-baggage GM2 achieved accuracy.
+
+Use the GM2 calculation:
+
+er = (1.96 × s × 100) / (sqrt(n) × sampleMean)
+
+Where:
+
+s = sample standard deviation.
+
+n = eligible independent sampling observations.
+
+sampleMean = arithmetic sample mean.
+
+Required relative accuracy:
+
+All adults: no greater than 1%.
+
+Male adults: no greater than 2%.
+
+Female adults: no greater than 2%.
+
+Checked baggage: no greater than 1%.
+
+Retain the existing Student's t confidence intervals for general descriptive analysis.
+
+Do not use the Student's t margin as a replacement for the EASA GM2 result.
+
+Sample eligibility
+
+Use only the correct eligible observations.
+
+Exclude or quarantine:
+
+Invalid measurements.
+
+Excluded records.
+
+Records from non-compliant equipment.
+
+Unverified legacy infant records where methodology is unknown.
+
+Records without the required survey and flight information.
+
+Duplicate or invalid observations.
+
+Make exclusions transparent and traceable.
+
+Regulatory sufficiency conditions
+
+In EASA mode, statistical sufficiency must require:
+
+Applicable numerical minimum reached.
+
+All-adult sample count reached.
+
+All-adult GM2 accuracy met.
+
+Male sample count reached when separate gender targets apply.
+
+Male GM2 accuracy met when applicable.
+
+Female sample count reached when separate gender targets apply.
+
+Female GM2 accuracy met when applicable.
+
+Checked-baggage sample count reached.
+
+Checked-baggage GM2 accuracy met.
+
+Do not mark the survey statistically complete simply because the required sample counts are met.
+
+UI implementation
+
+Add separate visible results in the Statistical Analysis page.
+
+Show:
+
+Male actual sample size.
+
+Male required sample size.
+
+Male sample mean.
+
+Male standard deviation.
+
+Male achieved er.
+
+Male target.
+
+Male pass/fail status.
+
+Repeat for female passengers.
+
+Use clear warnings when either category fails.
+
+PDF and evidence implementation
+
+Ensure the generated reports include all four calculation outputs, their inputs and the methodology version.
+
+Never claim a completed regulatory survey while mandatory accuracy requirements remain outstanding.
+
+Required numerical tests
+
+Create independently calculated test vectors for:
+
+All-adult er below 1%.
+
+All-adult er above 1%.
+
+Male er below 2%.
+
+Male er above 2%.
+
+Female er below 2%.
+
+Female er above 2%.
+
+Insufficient sample observations.
+
+Zero or invalid mean.
+
+Missing standard deviation.
+
+Excluded observations.
+
+Invalid equipment observations.
+
+Verify the formula independently using fixed numerical examples.
+
+SECTION 5 — P0: COMPLETE ALL-ADULT RATIO CALCULATION
+
+Inspect:
+
+evaluateAllAdultRatioAssessment()
+
+evaluateSampleSufficiency()
+
+Sampling Planner.
+
+Statistical Analysis.
+
+Reporting and PDF generation.
+
+Problem to resolve
+
+The application can currently display an applied male/female ratio without actually calculating the corresponding ratio-standardised all-adult average from the separate male and female sample means.
+
+This is incomplete.
+
+Implement actual ratio-weighted calculations
+
+The revised all-adult average must be derived transparently from the actual male and female sample means.
+
+Use:
+
+All-adult mean = (male share × male sample mean) + (female share × female sample mean)
+
+For standard reference ratios:
+
+Normal operations
+
+Male: 80%.
+
+Female: 20%.
+
+Holiday charters
+
+Male: 50%.
+
+Female: 50%.
+
+Alternative operator ratio
+
+Use only after the applicable evidence and conservativeness assessment has been completed.
+
+Do not substitute the simple pooled sample mean for the ratio-weighted revised standard mass.
+
+Keep both results separately:
+
+Observed pooled average.
+
+Ratio-standardised all-adult average.
+
+Show the difference between them.
+
+If the male/female results do not meet the applicable sample and precision requirements, label the standardised result provisional or unavailable.
+
+Aircraft-seat applicability
+
+Create separate, clearly identified applicability rules.
+
+Do not confuse the different seat thresholds.
+
+For the applicable aeroplane rules:
+
+20 or more seats: revised separate male/female average values.
+
+30 or more seats: all-adult revised average values may alternatively be applied.
+
+19 seats or fewer: the applicable mass increments must be applied to the separate average values.
+
+For small aeroplanes, implement the applicable increments:
+
+1–5 seats: 16 kg.
+
+6–9 seats: 8 kg.
+
+10–19 seats: 4 kg.
+
+Keep this separate from the passenger sample-size floor:
+
+40 or more seats: minimum 2,000 passenger observations.
+
+Fewer than 40 seats: minimum 50 × passenger seating capacity.
+
+These are different regulatory rules.
+
+Do not apply aeroplane-specific provisions indiscriminately to helicopters or other operation types. Implement a clear aircraft applicability model and require source validation before supporting additional categories.
+
+Rounding
+
+For revised standard masses:
+
+Round passenger mass values to the nearest whole kilogram.
+
+Apply the applicable checked-baggage rounding rule separately.
+
+Maintain unrounded source calculations in the evidence record.
+
+Show both unrounded and rounded values.
+
+Required tests
+
+Test aircraft seat boundaries:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Verify that the 20-seat, 30-seat and 40-seat rules remain separate.
+
+Test 80/20, 50/50 and alternative ratios using manually calculated numerical examples.
+
+SECTION 6 — P1: MAKE THE ALTERNATIVE RATIO ASSESSMENT EVIDENCE-BASED
+
+Inspect the existing alternative-ratio implementation.
+
+EASA AMC2 CAT.POL.MAB.100(e) requires an alternative male/female ratio to be supported by representative flight data covering at least 100 flights and meeting the applicable 84% conservativeness requirement.
+
+The application currently accepts manually supplied representative flight counts and 84th-percentile values.
+
+Improve this.
+
+Required implementation
+
+Where data is available, calculate the flight-level male/female ratio using actual individual flight observations.
+
+Use a unique flight-instance identifier.
+
+Do not identify a distinct flight using flight number alone, because the same flight number may operate on different dates.
+
+Use:
+
+Flight date.
+
+Flight identifier.
+
+Flight number.
+
+Route.
+
+Direction.
+
+Operator.
+
+Applicable survey population.
+
+Calculate the representative flight count using distinct flight instances.
+
+Calculate the distribution of observed male/female ratios from those flights.
+
+Calculate the applicable coverage assessment using a documented statistical method.
+
+Do not treat a manually typed 84th-percentile number as independently verified evidence.
+
+If historical flight-level evidence is imported:
+
+Store the source.
+
+Store the import date.
+
+Store the record count.
+
+Validate the data.
+
+Calculate the result from the source records.
+
+Record a checksum.
+
+Mark unsupported data as unverified.
+
+Display the flight coverage result, the proposed ratio, the evidence source and any limitations.
+
+The direction and precise conservative-ratio calculation must be verified against the current EASA text and reviewed by an aviation weight-and-balance specialist.
+
+Do not automatically approve a custom ratio. The operator and competent authority must retain their approval responsibilities.
+
+SECTION 7 — P1: INFANT AND WEIGHING-UNIT VALIDATION
+
+Review the existing paired adult-infant implementation.
+
+EASA AMC2 CAT.POL.MAB.100(e) states that infants should be weighed together with their accompanying adult when taking random passenger-weight samples.
+
+Preserve:
+
+Combined measured mass.
+
+Paired adult-infant identifier.
+
+Infant count.
+
+Number of people represented.
+
+Number of independent weighing events.
+
+Sampling-unit identifier.
+
+Never invent or subtract an assumed infant mass.
+
+Never accidentally treat the paired weighing event as two independent measurements.
+
+However, maintain separate concepts for:
+
+People represented.
+
+Measurement events.
+
+Statistical sampling units.
+
+Document exactly how the survey sample count is derived.
+
+Have the proposed counting method independently reviewed by a qualified aviation mass-and-balance specialist before claiming regulatory sufficiency.
+
+Legacy records with uncertain measurement methods must remain flagged for review.
+
+Add regression tests to ensure paired measurements do not inflate sample size.
+
+SECTION 8 — P1: FLIGHT REPRESENTATIVENESS AND SAMPLING QUALITY
+
+Improve the flight-level evidence architecture.
+
+Each passenger measurement should retain:
+
+Survey ID.
+
+Flight-instance ID.
+
+Flight number.
+
+Date.
+
+Route.
+
+Direction.
+
+Season.
+
+Aircraft type.
+
+Passenger category.
+
+Sampling stratum.
+
+Selection method.
+
+Inclusion probability, if known.
+
+Operator and station references.
+
+Improve the representativeness analysis.
+
+Show coverage across:
+
+Routes.
+
+Direction.
+
+Seasons.
+
+Aircraft seating capacity.
+
+Scheduled versus charter operations.
+
+Flight frequency.
+
+Relevant passenger populations.
+
+If selection probabilities are unequal, document the sampling design and do not treat all observations as equally weighted without a validated method.
+
+Keep the existing unadjusted flight-cluster limitation visible.
+
+Do not claim cluster-adjusted statistical accuracy unless a properly validated method has been implemented.
+
+SECTION 9 — P1: EQUIPMENT AND CALIBRATION VALIDATION
+
+Inspect src/engine/equipmentCompliance.ts, the eligibility engine and data-quality calculations.
+
+Use the exact applicable requirements in EASA AMC2 CAT.POL.MAB.100(e).
+
+For passenger weighing equipment, verify:
+
+Capacity of at least 150 kg.
+
+Display graduations of 500 g or finer.
+
+Accuracy of at least 0.5% or 200 g, whichever is greater.
+
+The permissible error calculation is:
+
+max(0.200 kg, 0.005 × actual load in kg)
+
+Apply this formula against the actual measurement load, not only a fixed reference mass.
+
+Preserve the distinction between:
+
+Regulatory equipment compliance.
+
+Manufacturer-rated equipment accuracy.
+
+Calibration evidence.
+
+Operator-configured quality thresholds.
+
+Validate calibration validity on the date of the measurement.
+
+Do not treat missing certificates as valid.
+
+Do not allow invalid equipment observations to silently enter EASA statistical analysis.
+
+Ensure checked-baggage weighing devices are handled according to the appropriate scope and are not incorrectly subjected to the passenger 150 kg capacity requirement.
+
+Create numerical tests at:
+
+20 kg.
+
+40 kg.
+
+60 kg.
+
+80 kg.
+
+120 kg.
+
+150 kg.
+
+Validate the change in permitted accuracy with measurement load.
+
+SECTION 10 — P1: SESSION MANAGEMENT
+
+Review authentication and cookie handling.
+
+The application uses HttpOnly cookie sessions and server-side token storage.
+
+Preserve this design.
+
+Implement reliable session-expiry behaviour:
+
+Handle HTTP 401 correctly.
+
+Attempt the secure server-side refresh flow.
+
+Avoid retry loops.
+
+Restore the authenticated user after successful refresh.
+
+Clear invalid cookies after failed refresh.
+
+Require login again when refresh fails.
+
+Pause sensitive workspace operations while authentication is unresolved.
+
+Ensure that expired sessions cannot continue reading or modifying previously selected organisation data.
+
+Test expired access tokens and revoked sessions.
+
+Never place access or refresh tokens in localStorage.
+
+SECTION 11 — P1: COMPLETE MULTI-ORGANISATION SMART STATION TELEMETRY
+
+Review:
+
+src/server/stationGateway.ts
+
+src/server/supabaseWorkspace.ts
+
+server.ts
+
+The current deployment relies on TELEMETRY_ORGANISATION_ID as an environment-level organisation setting.
+
+Improve this for future multi-organisation operation.
+
+Requirements:
+
+Each station must have an authenticated station identity.
+
+Each station must be registered to an authorised organisation.
+
+Organisation identity must come from the trusted server-side station registration.
+
+Do not trust a client-supplied organisation ID.
+
+Persist events under the correct organisation.
+
+Preserve event IDs, timestamps and sequence numbers.
+
+Prevent duplicate event ingestion.
+
+Restore events after server restart.
+
+Handle persistence failure reliably.
+
+Return acknowledgement only after the event has been durably stored or safely queued.
+
+Provide explicit retry behaviour.
+
+A server restart must not silently erase acknowledged, unpersisted events.
+
+Use idempotency keys and an observable dead-letter or failed-event mechanism.
+
+Keep the simulator clearly differentiated from actual physical hardware.
+
+Do not claim physical integration is complete without successful device tests.
+
+SECTION 12 — P1: AUDITABILITY AND EVIDENCE IMPROVEMENTS
+
+Every regulatory analysis should be reproducible.
+
+Create a versioned calculation-run record containing:
+
+Survey ID.
+
+Calculation run ID.
+
+Methodology version.
+
+Regulatory reference.
+
+Regulatory edition.
+
+Calculation timestamp.
+
+User identity.
+
+Organisation.
+
+Input dataset checksum.
+
+Sampling-plan version.
+
+Exclusion list.
+
+Equipment-validation result.
+
+Statistical parameters.
+
+Calculated results.
+
+Outstanding warnings.
+
+Reviewer status.
+
+Preserve previous calculation runs.
+
+If survey measurements or sampling inputs change, generate a new calculation run rather than overwriting the earlier result.
+
+The PDF should clearly identify which dataset and methodology version generated it.
+
+Add a clear distinction between:
+
+Draft analysis.
+
+Statistical targets met.
+
+Survey evidence reviewed.
+
+Operator approval pending.
+
+Final operator-approved result.
+
+Never label automatically generated evidence as officially EASA-approved.
+
+SECTION 13 — P2: PERFORMANCE AND APPLICATION EFFICIENCY
+
+Improve performance without unnecessarily complicating the architecture.
+
+Profile the current application first.
+
+Focus on:
+
+Statistical calculations
+
+Avoid repeated calculations when source data has not changed.
+
+Use memoisation for expensive derived statistics where appropriate.
+
+Use stable selectors.
+
+Avoid recomputing every survey when only one survey changes.
+
+Recalculate only the affected survey or analysis scope.
+
+Data entry
+
+Avoid unnecessary full-page rerenders.
+
+Preserve unsaved input when a harmless UI update occurs.
+
+Improve CSV parsing and validation feedback.
+
+Support larger imports safely.
+
+Display progress for large imports.
+
+Cloud persistence
+
+Avoid unnecessary full-workspace saves.
+
+Keep the existing optimistic revision checks.
+
+Debounce safe autosave operations.
+
+Prevent overlapping writes.
+
+Show saving, saved, offline, conflict and error states clearly.
+
+Large datasets
+
+Test synthetic datasets of:
+
+2,000 measurements.
+
+10,000 measurements.
+
+50,000 measurements.
+
+Measure:
+
+Initial workspace load.
+
+Statistical analysis time.
+
+CSV import time.
+
+Save time.
+
+Browser memory consumption.
+
+UI responsiveness.
+
+Set realistic performance targets from the measured baseline.
+
+Do not add Web Workers, complex caching or additional dependencies unless profiling demonstrates a genuine need.
+
+Document which operations should eventually move to the server.
+
+SECTION 14 — FUTURE DATABASE SCALABILITY
+
+The existing versioned workspace snapshot approach is suitable as a transitional architecture.
+
+Do not assume it will remain optimal for high-volume concurrent airline operations.
+
+Produce a database normalisation design covering:
+
+Surveys.
+
+Sampling plans.
+
+Passenger measurements.
+
+Checked-baggage measurements.
+
+Equipment.
+
+Calibration records.
+
+Quality issues.
+
+Exclusion and amendment events.
+
+Audit events.
+
+Calculation runs.
+
+Reports.
+
+Smart Station events.
+
+Preserve all existing identifiers and relationships.
+
+For future individual measurement records, use transactional operations and organisation-level isolation.
+
+Do not automatically migrate the entire application to a new schema as part of this stage.
+
+Produce the migration plan first, with documented data integrity checks.
+
+SECTION 15 — AUTOMATED TESTING AND VERIFICATION
+
+Preserve the existing test suite.
+
+Use the actual package scripts and Bun lockfile.
+
+Required baseline and final checks:
+
+bun install --frozen-lockfile
+
+bun test or the repository's documented test command.
+
+bun run lint or the actual configured lint command.
+
+TypeScript validation.
+
+Production frontend build.
+
+Production backend build.
+
+Production smoke test.
+
+Headless browser regression test.
+
+Add the following new suites:
+
+Organisation isolation
+
+A to B switching.
+
+Empty organisation.
+
+Rapid switching.
+
+Failed loading.
+
+Cross-organisation read.
+
+Cross-organisation save.
+
+Stale autosave.
+
+Database security
+
+Direct RPC bypass.
+
+Data Collector permissions.
+
+Data Analyst permissions.
+
+Reviewer read-only access.
+
+Actor impersonation.
+
+Direct audit update.
+
+Direct audit deletion.
+
+Membership revocation.
+
+Statistical validation
+
+All-adult er.
+
+Male er.
+
+Female er.
+
+Checked-baggage er.
+
+Separate male/female thresholds.
+
+Insufficient sample counts.
+
+Data exclusions.
+
+Paired infant units.
+
+Weighted all-adult average.
+
+Regulatory validation
+
+9-seat boundary.
+
+10-seat boundary.
+
+19-seat boundary.
+
+20-seat boundary.
+
+29-seat boundary.
+
+30-seat boundary.
+
+39-seat boundary.
+
+40-seat boundary.
+
+Alternative ratio data.
+
+100 representative flight boundary.
+
+84% coverage boundary.
+
+Baggage sample minimum.
+
+Equipment capacity and resolution.
+
+Load-dependent equipment accuracy.
+
+Authentication and telemetry
+
+Session expiry.
+
+Session refresh.
+
+Revoked user.
+
+Two organisations.
+
+Multiple stations.
+
+Incorrect station organisation mapping.
+
+Duplicate telemetry.
+
+Failed persistence.
+
+Server restart recovery.
+
+Regression
+
+Confirm all existing pages remain functional.
+
+Confirm:
+
+Survey creation.
+
+Survey editing.
+
+CSV import.
+
+Passenger entry.
+
+Baggage entry.
+
+Data-quality assessment.
+
+Statistical analysis.
+
+PDF exports.
+
+Audit history.
+
+Smart Station simulation.
+
+Settings.
+
+Demo workspace.
+
+Do not delete or weaken tests to achieve a passing test count.
+
+SECTION 16 — LIVE SUPABASE TESTING
+
+If valid production-like test credentials are available, perform real Supabase end-to-end testing.
+
+Use:
+
+Test Organisation A.
+
+Test Organisation B.
+
+Administrator A.
+
+Data Collector A.
+
+Data Analyst A.
+
+Reviewer A.
+
+User B belonging only to Organisation B.
+
+Verify actual database RLS, RPC and session behaviour.
+
+Do not use real passenger information.
+
+If credentials are not available:
+
+Complete local and mocked contract testing.
+
+Report live Supabase tests as BLOCKED.
+
+Do not mark the release as fully verified.
+
+Do not request private service-role keys in conversation messages or code prompts.
+
+SECTION 17 — DELIVERY AND RELEASE REQUIREMENTS
+
+Work in distinct stages.
+
+Stage F0
+
+Baseline, backup and inspection.
+
+Stage F1
+
+Organisation isolation and workspace switching.
+
+Stage F2
+
+Database permission hardening and audit protection.
+
+Stage F3
+
+Male/female achieved accuracy and all-adult ratio calculations.
+
+Stage F4
+
+Regulatory applicability, sampling and equipment verification.
+
+Stage F5
+
+Session handling and Smart Station telemetry.
+
+Stage F6
+
+Performance optimisation.
+
+Stage F7
+
+Regression testing and release documentation.
+
+At the end of each stage, report:
+
+What was implemented.
+
+Files changed.
+
+Tests executed.
+
+Tests passed.
+
+Tests failed.
+
+Tests blocked.
+
+Any schema migrations.
+
+Manual configuration required.
+
+Remaining risks.
+
+Do not progress to destructive migrations without a recoverable backup and validated rollback strategy.
+
+Produce:
+
+Complete updated source project.
+
+Updated SQL migrations.
+
+Updated test suites.
+
+Updated technical documentation.
+
+Updated permissions matrix.
+
+Updated regulatory methodology document.
+
+Updated release-readiness checklist.
+
+Actual test report.
+
+Known limitations.
+
+Next development recommendations.
+
+DEFINITION OF DONE
+
+Stage F is complete only when:
+
+Switching organisations cannot expose or overwrite another organisation's workspace.
+
+Empty organisations are handled safely.
+
+Database-level permissions cannot be bypassed.
+
+Audit history is protected.
+
+All-adult, male, female and baggage GM2 calculations are independently verified.
+
+Ratio-standardised mass calculations work correctly.
+
+Aircraft-seat thresholds are implemented separately.
+
+Alternative ratios are supported by genuine flight-level evidence.
+
+Equipment is checked against the applicable load-dependent accuracy requirement.
+
+Authentication and expiry work correctly.
+
+Telemetry is properly organisation-scoped.
+
+Performance is measured.
+
+Existing functionality remains intact.
+
+All executable regression tests pass.
+
+Live integration blockers are explicitly disclosed.
+
+FINAL DIRECTIVE
+
+Improve the current Definite Weight application, not its appearance alone.
+
+Prioritise:
+
+Data integrity.
+
+Statistical correctness.
+
+Regulatory traceability.
+
+Organisation security.
+
+Operational reliability.
+
+Performance.
+
+Maintainability.
+
+Customer readiness.
+
+Do not introduce unnecessary features.
+
+Do not fabricate test results, regulatory approvals, customer validation or hardware integrations.
+
+Do not claim the application is production-ready merely because the build succeeds.
+
+Preserve the existing application. Correct its weaknesses. Validate every important calculation. Make every critical operation traceable. Deliver a reliable product that can be demonstrated to an airline.

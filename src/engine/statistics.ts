@@ -1,4 +1,5 @@
 import type {
+  AircraftApplicabilityResult,
   AllAdultRatioAssessment,
   AllAdultRatioConfig,
   AnalysisPopulation,
@@ -10,6 +11,8 @@ import type {
   DataQualitySummary,
   Direction,
   EasaRelativeAccuracyResult,
+  FlightRatioDistribution,
+  FlightRatioEvidenceRow,
   MeasurementEligibilityResult,
   MethodologyConfig,
   PassengerMeasurement,
@@ -30,7 +33,9 @@ import {
 import {
   computeCategorySufficiency,
   EASA_REGULATORY_CONSTANTS,
+  evaluateAircraftSeatApplicability,
   evaluateSamplingPlan,
+  roundStandardPassengerMassKg,
   type CategorySufficiencyBreakdown,
 } from './sampling';
 
@@ -896,26 +901,272 @@ export function computeEasaGm2RelativeAccuracy(
 }
 
 /**
+ * Generates a unique flight-instance identifier combining date, flight ID/number,
+ * route, and direction so the same flight number on different dates is never collapsed.
+ */
+export function computeFlightInstanceId(m: {
+  flightId?: string;
+  flightNumber?: string;
+  date?: string;
+  routeCode?: string;
+  direction?: string;
+}): string {
+  const datePart = (m.date || 'unknown-date').trim();
+  const idPart = (m.flightId || m.flightNumber || 'unknown-flight').trim();
+  const routePart = (m.routeCode || 'unknown-route').trim();
+  const dirPart = (m.direction || 'unknown-dir').trim();
+  return `${datePart}::${idPart}::${routePart}::${dirPart}`;
+}
+
+export function computeRatioWeightedAllAdultMean(params: {
+  maleMeanKg: number | null;
+  femaleMeanKg: number | null;
+  maleSharePct: number;
+  femaleSharePct: number;
+  pooledAdultMeanKg?: number | null;
+  maleSufficient?: boolean;
+  femaleSufficient?: boolean;
+}): {
+  unroundedKg: number | null;
+  roundedKg: number | null;
+  pooledVsRatioDeltaKg: number | null;
+  status: 'Valid' | 'Provisional' | 'Unavailable';
+  note: string;
+} {
+  const {
+    maleMeanKg,
+    femaleMeanKg,
+    maleSharePct,
+    femaleSharePct,
+    pooledAdultMeanKg = null,
+    maleSufficient = false,
+    femaleSufficient = false,
+  } = params;
+
+  if (
+    maleMeanKg === null ||
+    femaleMeanKg === null ||
+    !Number.isFinite(maleMeanKg) ||
+    !Number.isFinite(femaleMeanKg) ||
+    maleMeanKg <= 0 ||
+    femaleMeanKg <= 0
+  ) {
+    return {
+      unroundedKg: null,
+      roundedKg: null,
+      pooledVsRatioDeltaKg: null,
+      status: 'Unavailable',
+      note: 'Ratio-standardised all-adult average is unavailable because eligible Male and/or Female sample means are missing.',
+    };
+  }
+
+  const shareTotal = maleSharePct + femaleSharePct;
+  const wMale = shareTotal > 0 ? maleSharePct / shareTotal : 0.8;
+  const wFemale = shareTotal > 0 ? femaleSharePct / shareTotal : 0.2;
+  const unroundedKg = wMale * maleMeanKg + wFemale * femaleMeanKg;
+  const roundedKg = roundStandardPassengerMassKg(unroundedKg);
+  const pooledVsRatioDeltaKg =
+    pooledAdultMeanKg !== null && Number.isFinite(pooledAdultMeanKg)
+      ? unroundedKg - pooledAdultMeanKg
+      : null;
+
+  if (maleSufficient && femaleSufficient) {
+    return {
+      unroundedKg,
+      roundedKg,
+      pooledVsRatioDeltaKg,
+      status: 'Valid',
+      note: `Ratio-standardised average computed from Male (${maleMeanKg.toFixed(2)} kg × ${(wMale * 100).toFixed(1)}%) + Female (${femaleMeanKg.toFixed(2)} kg × ${(wFemale * 100).toFixed(1)}%) = ${unroundedKg.toFixed(3)} kg (rounded ${roundedKg} kg).`,
+    };
+  }
+
+  return {
+    unroundedKg,
+    roundedKg,
+    pooledVsRatioDeltaKg,
+    status: 'Provisional',
+    note: `Provisional estimate: Male and/or Female sample count or GM2 ≤2% precision is not yet met. Computed as ${unroundedKg.toFixed(3)} kg (rounded ${roundedKg} kg).`,
+  };
+}
+
+export function computeAlternativeRatioFromFlights(
+  rows: FlightRatioEvidenceRow[]
+): {
+  distinctFlightCount: number;
+  distribution: FlightRatioDistribution | null;
+  warnings: string[];
+} {
+  const byInstance = new Map<string, { male: number; female: number }>();
+  const warnings: string[] = [];
+
+  for (const row of rows) {
+    const key = (
+      row.flightInstanceId?.trim() ||
+      computeFlightInstanceId({
+        flightNumber: row.flightNumber,
+        date: row.flightDate,
+        routeCode: row.routeCode,
+        direction: row.direction,
+      })
+    );
+    const prev = byInstance.get(key) || { male: 0, female: 0 };
+    prev.male += Math.max(0, Number(row.adultMaleCount) || 0);
+    prev.female += Math.max(0, Number(row.adultFemaleCount) || 0);
+    byInstance.set(key, prev);
+  }
+
+  const shares: number[] = [];
+  for (const agg of byInstance.values()) {
+    const total = agg.male + agg.female;
+    if (total > 0) {
+      shares.push((agg.male / total) * 100);
+    }
+  }
+
+  if (shares.length === 0) {
+    warnings.push('No valid flight-level sexed adult counts available to derive an empirical male-share distribution.');
+    return {
+      distinctFlightCount: byInstance.size,
+      distribution: null,
+      warnings,
+    };
+  }
+
+  shares.sort((a, b) => a - b);
+  return {
+    distinctFlightCount: shares.length,
+    distribution: {
+      distinctFlightCount: shares.length,
+      minMalePct: shares[0],
+      medianMalePct: quantileSorted(shares, 0.5),
+      p84MalePct: quantileSorted(shares, 0.84),
+      maxMalePct: shares[shares.length - 1],
+    },
+    warnings,
+  };
+}
+
+function dedupeEligibleAdultValues(
+  measurements: PassengerMeasurement[],
+  predicate: (m: PassengerMeasurement) => boolean,
+  eligibilityMap?: Map<string, MeasurementEligibilityResult>
+): number[] {
+  const seenIds = new Set<string>();
+  const values: number[] = [];
+  for (const m of measurements) {
+    if (seenIds.has(m.id)) continue;
+    seenIds.add(m.id);
+    if (!predicate(m)) continue;
+    if (eligibilityMap) {
+      if (!eligibilityMap.get(m.id)?.surveyEligible) continue;
+    } else if (m.isExcluded || !Number.isFinite(m.measuredMassKg) || m.measuredMassKg <= 0) {
+      continue;
+    }
+    if (!Number.isFinite(m.measuredMassKg) || m.measuredMassKg <= 0) continue;
+    values.push(m.measuredMassKg);
+  }
+  return values;
+}
+
+export function computeMaleEasaGm2Accuracy(
+  measurements: PassengerMeasurement[],
+  eligibilityMap?: Map<string, MeasurementEligibilityResult>,
+  targetRelativeAccuracyPct: number = EASA_REGULATORY_CONSTANTS.genderRelativeAccuracy * 100
+): EasaRelativeAccuracyResult {
+  const maleValues = dedupeEligibleAdultValues(
+    measurements,
+    (m) => m.passengerCategory === 'Male',
+    eligibilityMap
+  );
+  return computeEasaGm2RelativeAccuracy(maleValues, targetRelativeAccuracyPct);
+}
+
+export function computeFemaleEasaGm2Accuracy(
+  measurements: PassengerMeasurement[],
+  eligibilityMap?: Map<string, MeasurementEligibilityResult>,
+  targetRelativeAccuracyPct: number = EASA_REGULATORY_CONSTANTS.genderRelativeAccuracy * 100
+): EasaRelativeAccuracyResult {
+  const femaleValues = dedupeEligibleAdultValues(
+    measurements,
+    (m) => m.passengerCategory === 'Female',
+    eligibilityMap
+  );
+  return computeEasaGm2RelativeAccuracy(femaleValues, targetRelativeAccuracyPct);
+}
+
+export function computeBaggageEasaGm2Accuracy(
+  baggageMeasurements: BaggageMeasurement[],
+  targetRelativeAccuracyPct: number = EASA_REGULATORY_CONSTANTS.baggageRelativeAccuracy * 100
+): EasaRelativeAccuracyResult {
+  const seenIds = new Set<string>();
+  const values: number[] = [];
+  for (const b of baggageMeasurements) {
+    if (seenIds.has(b.id)) continue;
+    seenIds.add(b.id);
+    if (b.isExcluded || !Number.isFinite(b.weightKg) || b.weightKg <= 0) continue;
+    values.push(b.weightKg);
+  }
+  return computeEasaGm2RelativeAccuracy(values, targetRelativeAccuracyPct);
+}
+
+export interface EvaluateRatioOptions {
+  maleMeanKg?: number | null;
+  femaleMeanKg?: number | null;
+  pooledAdultMeanKg?: number | null;
+  maleSufficient?: boolean;
+  femaleSufficient?: boolean;
+  flightObservations?: PassengerMeasurement[];
+}
+
+/**
  * Evaluates EASA AMC2 / GM3 CAT.POL.MAB.100(e) all-adult male/female ratio assumptions:
  * - normal_80_20: Standard all-adult ratio for normal operations (80/20). 84% rule does NOT apply.
  * - holiday_50_50: Standard all-adult ratio for holiday charters (50/50). 84% rule does NOT apply.
  * - alternative_custom: Operator-proposed alternative ratio requiring representative data
- *   covering at least 100 flights and meeting the 84% conservative threshold (GM3).
+ *   covering at least 100 distinct flight instances and meeting the 84% conservative threshold (GM3).
+ *
+ * Also computes the ratio-standardised all-adult average transparently from Male & Female means
+ * without substituting the simple pooled sample mean.
  */
 export function evaluateAllAdultRatioAssessment(
   config: AllAdultRatioConfig | undefined,
   observedFlights: number,
   observedAdultMaleCount: number,
-  observedAdultFemaleCount: number
+  observedAdultFemaleCount: number,
+  options: EvaluateRatioOptions = {}
 ): AllAdultRatioAssessment {
   const mode = config?.mode || 'normal_80_20';
-  const repFlights = Math.max(0, Math.round(config?.representativeFlightCount ?? observedFlights));
   const minRequiredFlights = 100;
   const totalSexedAdults = observedAdultMaleCount + observedAdultFemaleCount;
   const observedMaleSharePct =
     totalSexedAdults > 0 ? (observedAdultMaleCount / totalSexedAdults) * 100 : null;
   const assumptions: string[] = [];
   const warnings: string[] = [];
+
+  const attachWeighted = (
+    appliedMalePct: number,
+    appliedFemalePct: number
+  ) => {
+    const rw = computeRatioWeightedAllAdultMean({
+      maleMeanKg: options.maleMeanKg ?? null,
+      femaleMeanKg: options.femaleMeanKg ?? null,
+      maleSharePct: appliedMalePct,
+      femaleSharePct: appliedFemalePct,
+      pooledAdultMeanKg: options.pooledAdultMeanKg ?? null,
+      maleSufficient: options.maleSufficient ?? false,
+      femaleSufficient: options.femaleSufficient ?? false,
+    });
+    return {
+      pooledAdultMeanKg: options.pooledAdultMeanKg ?? null,
+      maleMeanKg: options.maleMeanKg ?? null,
+      femaleMeanKg: options.femaleMeanKg ?? null,
+      ratioWeightedAllAdultMeanUnroundedKg: rw.unroundedKg,
+      ratioWeightedAllAdultMeanRoundedKg: rw.roundedKg,
+      pooledVsRatioDeltaKg: rw.pooledVsRatioDeltaKg,
+      ratioWeightedStatus: rw.status,
+      ratioWeightedNote: rw.note,
+    };
+  };
 
   if (mode === 'normal_80_20') {
     assumptions.push(
@@ -929,6 +1180,7 @@ export function evaluateAllAdultRatioAssessment(
         `Observed sexed-adult male share (${observedMaleSharePct.toFixed(1)}%) differs by more than 10 percentage points from the assumed 80/20 normal-operations ratio.`
       );
     }
+    const repFlights = Math.max(0, Math.round(config?.representativeFlightCount ?? observedFlights));
     return {
       mode,
       modeLabel: 'Normal Operations (80/20 Male/Female)',
@@ -947,6 +1199,11 @@ export function evaluateAllAdultRatioAssessment(
       statusLabel: 'Standard 80/20 Ratio Applicable (84% rule not applied)',
       assumptions,
       warnings,
+      distinctFlightInstanceCount: repFlights,
+      evidenceSourceType: 'standard_reference',
+      evidenceVerified: true,
+      flightRatioDistribution: null,
+      ...attachWeighted(80, 20),
     };
   }
 
@@ -962,6 +1219,7 @@ export function evaluateAllAdultRatioAssessment(
         `Observed sexed-adult male share (${observedMaleSharePct.toFixed(1)}%) differs by more than 10 percentage points from the assumed 50/50 holiday-charter ratio.`
       );
     }
+    const repFlights = Math.max(0, Math.round(config?.representativeFlightCount ?? observedFlights));
     return {
       mode,
       modeLabel: 'Holiday Charters (50/50 Male/Female)',
@@ -980,6 +1238,11 @@ export function evaluateAllAdultRatioAssessment(
       statusLabel: 'Standard 50/50 Holiday Charter Ratio Applicable (84% rule not applied)',
       assumptions,
       warnings,
+      distinctFlightInstanceCount: repFlights,
+      evidenceSourceType: 'standard_reference',
+      evidenceVerified: true,
+      flightRatioDistribution: null,
+      ...attachWeighted(50, 50),
     };
   }
 
@@ -994,25 +1257,79 @@ export function evaluateAllAdultRatioAssessment(
   const appliedMale = shareSum > 0 ? (rawMale / shareSum) * 100 : 80;
   const appliedFemale = 100 - appliedMale;
 
-  const flightCountMet = repFlights >= minRequiredFlights;
-  const p84 =
+  // Prefer imported flight-level records, then live survey flight observations, then unverified manual entry
+  let evidenceSourceType: AllAdultRatioAssessment['evidenceSourceType'] = 'manual_entry_unverified';
+  let evidenceVerified = false;
+  let flightRatioDistribution: FlightRatioDistribution | null = null;
+  let distinctFlightInstanceCount = Math.max(0, Math.round(config?.representativeFlightCount ?? observedFlights));
+  let p84: number | null =
     typeof config?.observed84thPercentileMalePct === 'number' &&
     Number.isFinite(config.observed84thPercentileMalePct)
       ? config.observed84thPercentileMalePct
       : null;
+
+  if (config?.importedFlightRecords && config.importedFlightRecords.length > 0) {
+    const derived = computeAlternativeRatioFromFlights(config.importedFlightRecords);
+    distinctFlightInstanceCount = derived.distinctFlightCount;
+    flightRatioDistribution = derived.distribution;
+    evidenceSourceType = 'imported_flight_summary';
+    if (derived.distribution) {
+      p84 = derived.distribution.p84MalePct;
+      evidenceVerified = Boolean(config.evidenceSourceRef?.trim() || config.importedChecksumSha256?.trim());
+    }
+    warnings.push(...derived.warnings);
+  } else if (options.flightObservations && options.flightObservations.length > 0) {
+    const grouped = new Map<string, FlightRatioEvidenceRow>();
+    for (const m of options.flightObservations) {
+      if (m.passengerCategory !== 'Male' && m.passengerCategory !== 'Female') continue;
+      const key = computeFlightInstanceId(m);
+      const row = grouped.get(key) || {
+        flightInstanceId: key,
+        flightNumber: m.flightNumber,
+        flightDate: m.date,
+        routeCode: m.routeCode,
+        direction: m.direction,
+        adultMaleCount: 0,
+        adultFemaleCount: 0,
+      };
+      if (m.passengerCategory === 'Male') row.adultMaleCount += 1;
+      if (m.passengerCategory === 'Female') row.adultFemaleCount += 1;
+      grouped.set(key, row);
+    }
+    if (grouped.size > 0) {
+      const derived = computeAlternativeRatioFromFlights(Array.from(grouped.values()));
+      distinctFlightInstanceCount = derived.distinctFlightCount;
+      flightRatioDistribution = derived.distribution;
+      evidenceSourceType = 'individual_flight_observations';
+      if (derived.distribution) {
+        p84 = derived.distribution.p84MalePct;
+        evidenceVerified = true;
+      }
+      warnings.push(...derived.warnings);
+    }
+  } else {
+    warnings.push(
+      'Manually entered representative flight counts and 84th-percentile figures are NOT independently verified evidence; attach flight-level records.'
+    );
+  }
+
+  const flightCountMet = distinctFlightInstanceCount >= minRequiredFlights;
   const conservative84Met = p84 !== null ? appliedMale >= p84 - 1e-9 : null;
-  const eligible = flightCountMet && conservative84Met === true;
+  const eligible = flightCountMet && conservative84Met === true && evidenceVerified;
 
   assumptions.push(
-    'GM3 CAT.POL.MAB.100(e): An alternative all-adult male/female ratio must be supported by representative flight data covering at least 100 flights.'
+    'GM3 CAT.POL.MAB.100(e): An alternative all-adult male/female ratio must be supported by representative flight data covering at least 100 distinct flight instances.'
   );
   assumptions.push(
     'The alternative ratio must be conservative relative to the 84th percentile (84% requirement) of the representative flight male-share distribution.'
   );
+  assumptions.push(
+    'Operator and competent authority retain approval responsibility; custom ratios are never automatically approved.'
+  );
 
   if (!flightCountMet) {
     warnings.push(
-      `Alternative ratio lacks required representative flight volume (${repFlights} / ${minRequiredFlights} flights minimum).`
+      `Alternative ratio lacks required representative flight volume (${distinctFlightInstanceCount} / ${minRequiredFlights} distinct flight instances minimum).`
     );
   }
   if (p84 === null) {
@@ -1024,7 +1341,7 @@ export function evaluateAllAdultRatioAssessment(
       `Proposed alternative male share (${appliedMale.toFixed(1)}%) is below the 84th-percentile benchmark (${p84.toFixed(1)}%) — not conservative under GM3.`
     );
   }
-  if (!config?.evidenceSourceRef?.trim()) {
+  if (!config?.evidenceSourceRef?.trim() && evidenceSourceType !== 'individual_flight_observations') {
     warnings.push('No documentary evidence reference is attached for the alternative ratio.');
   }
 
@@ -1037,17 +1354,22 @@ export function evaluateAllAdultRatioAssessment(
     ratioLabel: `${appliedMale.toFixed(1)}% M / ${appliedFemale.toFixed(1)}% F`,
     rule84Applied: true,
     rule84Required: true,
-    representativeFlightCount: repFlights,
+    representativeFlightCount: distinctFlightInstanceCount,
     minRequiredFlightsForAlternative: minRequiredFlights,
     flightCountRequirementMet: flightCountMet,
     observed84thPercentileMalePct: p84,
     conservative84RequirementMet: conservative84Met,
     eligibleForAllAdultUse: eligible,
     statusLabel: eligible
-      ? 'Alternative Ratio Meets GM3 Criteria (≥100 flights & ≥84% conservative)'
-      : 'Alternative Ratio Incomplete / Non-Conservative — Authority Review Required',
+      ? 'Alternative Ratio Meets GM3 Criteria (verified ≥100 flights & ≥84% conservative — authority review required)'
+      : 'Alternative Ratio Unverified / Incomplete / Non-Conservative — Authority Review Required',
     assumptions,
     warnings,
+    distinctFlightInstanceCount,
+    evidenceSourceType,
+    evidenceVerified,
+    flightRatioDistribution,
+    ...attachWeighted(appliedMale, appliedFemale),
   };
 }
 
@@ -1060,12 +1382,17 @@ export interface SampleSufficiencyReport {
   remainingObservations: number;
   achievedRelativeMarginPct: number | null;
   easaRelativeAccuracy: EasaRelativeAccuracyResult;
+  maleEasaRelativeAccuracy: EasaRelativeAccuracyResult;
+  femaleEasaRelativeAccuracy: EasaRelativeAccuracyResult;
   targetRelativeAccuracyPct: number;
+  genderTargetRelativeAccuracyPct: number;
   statisticalTargetReached: boolean;
   regulatoryMinimumReached: boolean;
+  easaAllConditionsMet: boolean;
   categorySufficiency: CategorySufficiencyBreakdown;
   baggageSufficiency: BaggageSufficiencyResult | null;
   allAdultRatioAssessment: AllAdultRatioAssessment;
+  aircraftApplicability: AircraftApplicabilityResult;
   unadjustedClusterLimitation: string;
   representativenessReviewedCount: number;
   representativenessTotalCount: number;
@@ -1145,58 +1472,64 @@ export function evaluateSampleSufficiency(
     calc.calculationMode === 'easa_regulatory'
       ? EASA_REGULATORY_CONSTANTS.allAdultRelativeAccuracy * 100
       : effectivePlan.targetRelativeAccuracy * 100;
+  const genderTargetRelAccPct =
+    calc.calculationMode === 'easa_regulatory'
+      ? EASA_REGULATORY_CONSTANTS.genderRelativeAccuracy * 100
+      : effectivePlan.genderRelativeAccuracy * 100;
+
   // Descriptive Student's t relative margin (kept strictly separate from EASA GM2 er)
   const achievedRelPct = adultStats.confidenceInterval.relativeMarginOfErrorPct;
 
-  // Compute EASA GM2 relative accuracy: er = (1.96 * s * 100) / (sqrt(n) * mean)
-  const eligibleAdultValues = surveyMeasurements
-    .filter((m) => {
-      if (!isAdultPassengerCategory(m.passengerCategory)) return false;
-      if (eligibilityMap) return Boolean(eligibilityMap.get(m.id)?.surveyEligible);
-      return !m.isExcluded && Number.isFinite(m.measuredMassKg) && m.measuredMassKg > 0;
-    })
-    .map((m) => m.measuredMassKg);
-
+  // Compute EASA GM2 relative accuracy independently for All-Adult, Male, and Female
+  const eligibleAdultValues = dedupeEligibleAdultValues(
+    surveyMeasurements,
+    (m) => isAdultPassengerCategory(m.passengerCategory),
+    eligibilityMap
+  );
   const easaRelativeAccuracy = computeEasaGm2RelativeAccuracy(
     eligibleAdultValues,
     targetRelAccPct
   );
+  const maleEasaRelativeAccuracy = computeMaleEasaGm2Accuracy(
+    surveyMeasurements,
+    eligibilityMap,
+    genderTargetRelAccPct
+  );
+  const femaleEasaRelativeAccuracy = computeFemaleEasaGm2Accuracy(
+    surveyMeasurements,
+    eligibilityMap,
+    genderTargetRelAccPct
+  );
 
-  // Use EASA GM2 er for regulatory sufficiency; use Student's t margin only in non-regulatory modes
+  const regulatoryMinimumReached = actualValidSample >= calc.regulatoryMinimum;
+  const maleAccuracyRequired =
+    effectivePlan.includeSeparateGenderTargets && catSuff.male !== null;
+  const femaleAccuracyRequired =
+    effectivePlan.includeSeparateGenderTargets && catSuff.female !== null;
+
+  // Use EASA GM2 er for regulatory sufficiency; require ALL applicable categories to pass
   const statisticalTargetReached =
     calc.calculationMode === 'easa_regulatory'
       ? calc.valid &&
         calc.allAdultStatisticalSample !== null &&
         actualValidSample >= calc.allAdultStatisticalSample &&
-        easaRelativeAccuracy.thresholdMet
+        easaRelativeAccuracy.thresholdMet &&
+        (!maleAccuracyRequired ||
+          (Boolean(catSuff.male?.met) && maleEasaRelativeAccuracy.thresholdMet)) &&
+        (!femaleAccuracyRequired ||
+          (Boolean(catSuff.female?.met) && femaleEasaRelativeAccuracy.thresholdMet))
       : calc.allAdultStatisticalSample !== null &&
         actualValidSample >= calc.allAdultStatisticalSample &&
         actualValidSample > 1 &&
         achievedRelPct !== null &&
         achievedRelPct <= targetRelAccPct;
 
-  const regulatoryMinimumReached = actualValidSample >= calc.regulatoryMinimum;
-
-  // EASA AMC2 / GM3 All-Adult Male/Female Ratio Assessment
-  const distinctAdultFlights = new Set(
-    surveyMeasurements
-      .filter((m) => isAdultPassengerCategory(m.passengerCategory) && m.flightNumber?.trim())
-      .map((m) => m.flightNumber.trim())
-  ).size;
-  const allAdultRatioAssessment = evaluateAllAdultRatioAssessment(
-    effectivePlan.allAdultRatioConfig,
-    distinctAdultFlights,
-    catSuff.male?.actual ??
-      surveyMeasurements.filter((m) => m.passengerCategory === 'Male' && (!eligibilityMap || eligibilityMap.get(m.id)?.surveyEligible)).length,
-    catSuff.female?.actual ??
-      surveyMeasurements.filter((m) => m.passengerCategory === 'Female' && (!eligibilityMap || eligibilityMap.get(m.id)?.surveyEligible)).length
-  );
-
   // Checked-baggage sufficiency assessment (mandatory >=2,000 pieces & <=1% GM2 er in EASA mode)
   let baggageSufficiency: BaggageSufficiencyResult | null = null;
   if (baggageMeasurements !== undefined) {
-    const validBags = baggageMeasurements.filter(
-      (b) => b.surveyId === survey.id && !b.isExcluded && Number.isFinite(b.weightKg) && b.weightKg > 0
+    const surveyBags = baggageMeasurements.filter((b) => b.surveyId === survey.id);
+    const validBags = surveyBags.filter(
+      (b) => !b.isExcluded && Number.isFinite(b.weightKg) && b.weightKg > 0
     );
     const bagMinPieces =
       calc.calculationMode === 'easa_regulatory'
@@ -1206,10 +1539,7 @@ export function evaluateSampleSufficiency(
       calc.calculationMode === 'easa_regulatory'
         ? EASA_REGULATORY_CONSTANTS.baggageRelativeAccuracy * 100
         : effectivePlan.baggageTargetRelAccuracy * 100;
-    const bagEr = computeEasaGm2RelativeAccuracy(
-      validBags.map((b) => b.weightKg),
-      bagTargetPct
-    );
+    const bagEr = computeBaggageEasaGm2Accuracy(surveyBags, bagTargetPct);
     const bagReq = Math.max(bagMinPieces, calc.baggageStatisticalSample ?? bagMinPieces);
     const bagMinMet = validBags.length >= bagMinPieces;
     const bagAccMet = bagEr.thresholdMet;
@@ -1225,10 +1555,57 @@ export function evaluateSampleSufficiency(
       overallMet: bagMinMet && bagAccMet,
       outstandingNote:
         bagMinMet && bagAccMet
-          ? `Checked baggage meets ${bagMinPieces.toLocaleString()} piece floor and ±${bagTargetPct.toFixed(2)}% EASA GM2 accuracy.`
+          ? `Checked baggage meets ${bagMinPieces.toLocaleString()} piece floor and ≤${bagTargetPct.toFixed(2)}% EASA GM2 accuracy.`
           : `Checked baggage requires ${Math.max(0, bagReq - validBags.length).toLocaleString()} more piece(s) and/or tighter GM2 relative accuracy (${bagEr.achievedRelativeAccuracyPct !== null ? `${bagEr.achievedRelativeAccuracyPct.toFixed(2)}%` : 'N/A'} vs ≤${bagTargetPct.toFixed(2)}%).`,
     };
   }
+
+  // Distinct flight instances (never flightNumber alone!)
+  const eligibleAdultRows = surveyMeasurements.filter((m) => {
+    if (!isAdultPassengerCategory(m.passengerCategory)) return false;
+    if (eligibilityMap) return Boolean(eligibilityMap.get(m.id)?.surveyEligible);
+    return !m.isExcluded && Number.isFinite(m.measuredMassKg) && m.measuredMassKg > 0;
+  });
+  const distinctAdultFlightInstances = new Set(
+    eligibleAdultRows.map((m) => computeFlightInstanceId(m))
+  ).size;
+
+  const maleSufficient =
+    maleEasaRelativeAccuracy.thresholdMet &&
+    (!catSuff.male || catSuff.male.met);
+  const femaleSufficient =
+    femaleEasaRelativeAccuracy.thresholdMet &&
+    (!catSuff.female || catSuff.female.met);
+
+  const allAdultRatioAssessment = evaluateAllAdultRatioAssessment(
+    effectivePlan.allAdultRatioConfig,
+    distinctAdultFlightInstances,
+    maleEasaRelativeAccuracy.n,
+    femaleEasaRelativeAccuracy.n,
+    {
+      maleMeanKg: maleEasaRelativeAccuracy.mean,
+      femaleMeanKg: femaleEasaRelativeAccuracy.mean,
+      pooledAdultMeanKg: adultStats.mean,
+      maleSufficient,
+      femaleSufficient,
+      flightObservations: eligibleAdultRows,
+    }
+  );
+
+  const aircraftApplicability = evaluateAircraftSeatApplicability(
+    effectivePlan.seatingCapacity,
+    'aeroplane'
+  );
+
+  const baggageRequiredForSurvey = survey.surveyType !== 'Passenger Weight Survey';
+  const easaAllConditionsMet =
+    calc.calculationMode === 'easa_regulatory' &&
+    calc.valid &&
+    regulatoryMinimumReached &&
+    statisticalTargetReached &&
+    (!baggageRequiredForSurvey || baggageSufficiency === null || baggageSufficiency.overallMet) &&
+    (allAdultRatioAssessment.mode !== 'alternative_custom' ||
+      allAdultRatioAssessment.eligibleForAllAdultUse);
 
   const unadjustedClusterLimitation =
     adultStats.confidenceInterval.clusterAssessment?.limitations.join(' ') ||
@@ -1263,24 +1640,36 @@ export function evaluateSampleSufficiency(
       `Collect ${(calc.regulatoryMinimum - actualValidSample).toLocaleString()} additional survey-eligible adult measurements to reach the ${calc.regulatoryMinimum.toLocaleString()} configured minimum.`
     );
   }
-  if (!statisticalTargetReached) {
-    if (calc.calculationMode === 'easa_regulatory') {
+  if (calc.calculationMode === 'easa_regulatory') {
+    if (
+      actualValidSample < 2 ||
+      easaRelativeAccuracy.achievedRelativeAccuracyPct === null ||
+      !easaRelativeAccuracy.thresholdMet ||
+      (calc.allAdultStatisticalSample !== null && actualValidSample < calc.allAdultStatisticalSample)
+    ) {
       outstandingRequirements.push(
         actualValidSample < 2 || easaRelativeAccuracy.achievedRelativeAccuracyPct === null
           ? 'Insufficient survey-eligible adult observations to evaluate EASA GM2 relative accuracy (er).'
-          : `EASA GM2 achieved relative accuracy (er = ${easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%) exceeds the ≤${targetRelAccPct.toFixed(2)}% threshold or required statistical sample (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
-      );
-    } else {
-      outstandingRequirements.push(
-        actualValidSample < 2 || achievedRelPct === null
-          ? 'Insufficient survey-eligible adult observations to evaluate statistical margin of error.'
-          : `Achieved relative margin of error (±${achievedRelPct.toFixed(2)}%) exceeds the ±${targetRelAccPct.toFixed(2)}% target or statistical sample count (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
+          : `All-Adult EASA GM2 achieved relative accuracy (er = ${easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%) exceeds the ≤${targetRelAccPct.toFixed(2)}% threshold or required statistical sample (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
       );
     }
+  } else if (!statisticalTargetReached) {
+    outstandingRequirements.push(
+      actualValidSample < 2 || achievedRelPct === null
+        ? 'Insufficient survey-eligible adult observations to evaluate statistical margin of error.'
+        : `Achieved relative margin of error (±${achievedRelPct.toFixed(2)}%) exceeds the ±${targetRelAccPct.toFixed(2)}% target or statistical sample count (${calc.allAdultStatisticalSample?.toLocaleString() ?? 'N/A'}) is not yet met.`
+    );
   }
   if (catSuff.male && !catSuff.male.met) {
     outstandingRequirements.push(
       `Male adult sub-sample requires ${(catSuff.male.required - catSuff.male.actual).toLocaleString()} more survey-eligible observations (${catSuff.male.actual}/${catSuff.male.required}).`
+    );
+  }
+  if (maleAccuracyRequired && !maleEasaRelativeAccuracy.thresholdMet) {
+    outstandingRequirements.push(
+      maleEasaRelativeAccuracy.achievedRelativeAccuracyPct === null
+        ? 'Male EASA GM2 achieved relative accuracy (er) cannot be calculated (n < 2 eligible observations).'
+        : `Male EASA GM2 achieved relative accuracy (er = ${maleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%) exceeds the ≤${genderTargetRelAccPct.toFixed(2)}% threshold.`
     );
   }
   if (catSuff.female && !catSuff.female.met) {
@@ -1288,16 +1677,23 @@ export function evaluateSampleSufficiency(
       `Female adult sub-sample requires ${(catSuff.female.required - catSuff.female.actual).toLocaleString()} more survey-eligible observations (${catSuff.female.actual}/${catSuff.female.required}).`
     );
   }
+  if (femaleAccuracyRequired && !femaleEasaRelativeAccuracy.thresholdMet) {
+    outstandingRequirements.push(
+      femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct === null
+        ? 'Female EASA GM2 achieved relative accuracy (er) cannot be calculated (n < 2 eligible observations).'
+        : `Female EASA GM2 achieved relative accuracy (er = ${femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(2)}%) exceeds the ≤${genderTargetRelAccPct.toFixed(2)}% threshold.`
+    );
+  }
   if (
     baggageSufficiency &&
     !baggageSufficiency.overallMet &&
-    survey.surveyType !== 'Passenger Weight Survey'
+    baggageRequiredForSurvey
   ) {
     outstandingRequirements.push(baggageSufficiency.outstandingNote);
   }
   if (allAdultRatioAssessment.mode === 'alternative_custom' && !allAdultRatioAssessment.eligibleForAllAdultUse) {
     outstandingRequirements.push(
-      `Alternative all-adult ratio does not yet meet GM3 criteria (${allAdultRatioAssessment.representativeFlightCount}/100 flights, 84% requirement).`
+      `Alternative all-adult ratio does not yet meet verified GM3 criteria (${allAdultRatioAssessment.representativeFlightCount}/100 distinct flight instances, 84% requirement).`
     );
   }
 
@@ -1330,12 +1726,17 @@ export function evaluateSampleSufficiency(
     remainingObservations,
     achievedRelativeMarginPct: achievedRelPct,
     easaRelativeAccuracy,
+    maleEasaRelativeAccuracy,
+    femaleEasaRelativeAccuracy,
     targetRelativeAccuracyPct: targetRelAccPct,
+    genderTargetRelativeAccuracyPct: genderTargetRelAccPct,
     statisticalTargetReached,
     regulatoryMinimumReached,
+    easaAllConditionsMet,
     categorySufficiency: catSuff,
     baggageSufficiency,
     allAdultRatioAssessment,
+    aircraftApplicability,
     unadjustedClusterLimitation,
     representativenessReviewedCount,
     representativenessTotalCount,

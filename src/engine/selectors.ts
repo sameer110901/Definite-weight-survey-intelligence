@@ -65,6 +65,44 @@ export function createWorkspaceIndexes(
   };
 }
 
+/**
+ * Groups items by `surveyId` while reusing the previous array reference for any survey
+ * whose member element references and order are unchanged. Enables O(1) cache hits when
+ * recomputing per-survey data-quality and eligibility maps.
+ */
+export function groupBySurveyWithStableRefs<T extends { surveyId: string }>(
+  items: T[],
+  previous?: Map<string, T[]>
+): Map<string, T[]> {
+  const next = new Map<string, T[]>();
+  for (const item of items) {
+    let arr = next.get(item.surveyId);
+    if (!arr) {
+      arr = [];
+      next.set(item.surveyId, arr);
+    }
+    arr.push(item);
+  }
+  if (previous) {
+    for (const [surveyId, arr] of next.entries()) {
+      const prevArr = previous.get(surveyId);
+      if (prevArr && prevArr.length === arr.length) {
+        let same = true;
+        for (let i = 0; i < arr.length; i++) {
+          if (prevArr[i] !== arr[i]) {
+            same = false;
+            break;
+          }
+        }
+        if (same) {
+          next.set(surveyId, prevArr);
+        }
+      }
+    }
+  }
+  return next;
+}
+
 export function selectMeasurementsBySurvey(
   measurements: PassengerMeasurement[],
   surveyId: string,

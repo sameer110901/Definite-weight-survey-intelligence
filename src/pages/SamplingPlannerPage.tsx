@@ -1475,23 +1475,88 @@ export const SamplingPlannerPage: React.FC = () => {
           </div>
 
           {sufficiency?.allAdultRatioAssessment && (
-            <div className="mt-3 rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs space-y-1">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-[#10243A]">
-                  {sufficiency.allAdultRatioAssessment.ratioLabel} ({sufficiency.allAdultRatioAssessment.regulatoryRef})
-                </span>
-                <span className="text-[11px] text-[#475569]">
-                  84% rule: {sufficiency.allAdultRatioAssessment.rule84Applied ? 'Applied (GM3)' : 'Not applied'}
-                </span>
-              </div>
-              <div className="text-[11px] text-[#475569]">
-                {sufficiency.allAdultRatioAssessment.statusLabel}
-              </div>
-              {sufficiency.allAdultRatioAssessment.warnings.map((w, i) => (
-                <div key={i} className="text-[11px] text-[#D98B20]">
-                  • {w}
+            <div className="mt-3 space-y-2">
+              <div className="rounded border border-[#E2E8F0] bg-[#F5F7FA] p-3 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[#10243A]">
+                    {sufficiency.allAdultRatioAssessment.ratioLabel} ({sufficiency.allAdultRatioAssessment.regulatoryRef})
+                  </span>
+                  <span className="text-[11px] text-[#475569]">
+                    84% rule: {sufficiency.allAdultRatioAssessment.rule84Applied ? 'Applied (GM3)' : 'Not applied'}
+                  </span>
                 </div>
-              ))}
+                <div className="text-[11px] text-[#475569]">
+                  {sufficiency.allAdultRatioAssessment.statusLabel}
+                </div>
+                <div className="grid gap-1.5 border-t border-[#E2E8F0] pt-2 text-[11px] text-[#334155] sm:grid-cols-2">
+                  <div>
+                    Ratio-weighted mean:{' '}
+                    <span className="font-mono font-semibold text-[#2463A6]">
+                      {sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== null &&
+                      sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== undefined
+                        ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg (rounded: ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg)`
+                        : 'Unavailable'}
+                    </span>
+                    {sufficiency.allAdultRatioAssessment.ratioWeightedStatus && (
+                      <span className="ml-1 text-[#64748B]">
+                        [{sufficiency.allAdultRatioAssessment.ratioWeightedStatus}]
+                      </span>
+                    )}
+                  </div>
+                  <div>
+                    Pooled adult mean:{' '}
+                    <span className="font-mono">
+                      {sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== null &&
+                      sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== undefined
+                        ? `${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg.toFixed(2)} kg`
+                        : 'N/A'}
+                    </span>
+                    {sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== null &&
+                    sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== undefined
+                      ? ` (Δ ${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg >= 0 ? '+' : ''}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg.toFixed(2)} kg)`
+                      : ''}
+                  </div>
+                </div>
+                {sufficiency.allAdultRatioAssessment.evidenceSourceType && (
+                  <div className="text-[11px] text-[#64748B]">
+                    Evidence source: {sufficiency.allAdultRatioAssessment.evidenceSourceType} ·{' '}
+                    Distinct flight instances:{' '}
+                    {sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount ??
+                      sufficiency.allAdultRatioAssessment.representativeFlightCount ??
+                      0}
+                    {sufficiency.allAdultRatioAssessment.evidenceVerified === false && (
+                      <span className="ml-1 font-medium text-[#D98B20]">
+                        — Unverified manual entry cannot satisfy GM3.
+                      </span>
+                    )}
+                  </div>
+                )}
+                {sufficiency.allAdultRatioAssessment.warnings.map((w, i) => (
+                  <div key={i} className="text-[11px] text-[#D98B20]">
+                    • {w}
+                  </div>
+                ))}
+              </div>
+
+              <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-[11px] text-[#334155] space-y-1">
+                <div className="font-semibold text-[#10243A]">
+                  Aircraft-Seat Applicability (Distinct from Sample-Size Floor)
+                </div>
+                <div>
+                  Small-aeroplane band: <strong>{sufficiency.aircraftApplicability.smallAeroplaneBandLabel}</strong>
+                </div>
+                <div>
+                  Revised separate male/female averages:{' '}
+                  <strong>{sufficiency.aircraftApplicability.separateMaleFemaleRevisedAllowed ? 'Permitted' : 'Requires source validation'}</strong>
+                  {' · '}
+                  All-adult revised average (30+ rule):{' '}
+                  <strong>{sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'Permitted' : 'Not permitted'}</strong>
+                </div>
+                <div>
+                  Passenger sample-size floor (40-seat / 50× rule):{' '}
+                  <strong>{sufficiency.aircraftApplicability.passengerSampleFloorRule}</strong>
+                </div>
+              </div>
             </div>
           )}
         </section>

@@ -6,6 +6,7 @@ import {
   isConfiguredSecret,
   isPrivateOrReservedIp,
   isSameOriginRequest,
+  parseStationRegistryEnv,
   probeUpstreamEndpoint,
   pullUpstreamTelemetry,
   readServerGatewayConfig,
@@ -332,3 +333,57 @@ test('Gateway 6: probeUpstreamEndpoint and pullUpstreamTelemetry enforce DNS pub
   assert.equal('passengerName' in events[0].payload, false);
   assert.equal(events[0].payload.simulated, false);
 });
+
+test('Stage F5: parseStationRegistryEnv hashes keys, rejects invalid entries, and scopes idempotency keys per organisation', () => {
+  const parsed = parseStationRegistryEnv(
+    JSON.stringify({
+      'STN-1': { organisationId: 'org-a', apiKey: 'secret_alpha_key_123456' },
+      'STN-2': { organisationId: 'org-b', apiKey: 'secret_beta_key_654321' },
+      'STN-BAD': { organisationId: '', apiKey: 'x' },
+    })
+  );
+  assert.equal(parsed.length, 2);
+  assert.ok(Buffer.isBuffer(parsed[0].apiKeyHash));
+
+  const store = new StationGatewayStore();
+  for (const reg of parsed) store.registerTrustedStation(reg);
+
+  assert.equal(store.verifyTrustedStationCredential('STN-1', 'secret_alpha_key_123456'), 'matched');
+  assert.equal(store.verifyTrustedStationCredential('STN-1', 'secret_beta_key_654321'), 'mismatch');
+  assert.equal(store.verifyTrustedStationCredential('STN-UNKNOWN', 'anything'), 'unregistered');
+
+  // Unregistered station rejected when trusted registry is active
+  const unknownIngest = store.ingestMeasurement(
+    {
+      stationId: 'STN-UNKNOWN',
+      idempotencyKey: 'SHARED-IDEMP-1',
+      combinedMassKg: 75,
+    },
+    undefined
+  );
+  assert.equal(unknownIngest.httpStatus, 403);
+
+  // Same idempotencyKey accepted independently for org-a and org-b
+  const ingestA = store.ingestMeasurement(
+    {
+      stationId: 'STN-1',
+      idempotencyKey: 'SHARED-IDEMP-1',
+      combinedMassKg: 76.2,
+    },
+    undefined
+  );
+  const ingestB = store.ingestMeasurement(
+    {
+      stationId: 'STN-2',
+      idempotencyKey: 'SHARED-IDEMP-1',
+      combinedMassKg: 84.9,
+    },
+    undefined
+  );
+  assert.equal(ingestA.httpStatus, 201);
+  assert.equal(ingestB.httpStatus, 201);
+  assert.equal(store.getEventsSince(0, 'org-a').length, 1);
+  assert.equal(store.getEventsSince(0, 'org-b').length, 1);
+  assert.equal(store.getEventsSince(0, 'org-c').length, 0);
+});
+

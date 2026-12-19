@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createServerApp } from '../../server.ts';
 import {
@@ -7,12 +9,16 @@ import {
   InMemoryTestWorkspaceBackend,
   readSupabaseServerConfig,
   TelemetryPersistenceQueue,
+  validateAuditEventAppend,
   validateWorkspaceWritePermissions,
   verifySupabaseAccessToken,
   type SupabaseServerConfig,
 } from './supabaseWorkspace.ts';
-import { StationGatewayStore } from './stationGateway.ts';
-import { createWorkspaceRepository } from '../storage/workspaceRepository.ts';
+import { parseStationRegistryEnv, StationGatewayStore } from './stationGateway.ts';
+import {
+  __resetRefreshStateForTests,
+  createWorkspaceRepository,
+} from '../storage/workspaceRepository.ts';
 import type { AppState } from '../types/domain';
 
 const TEST_CONFIG: SupabaseServerConfig = {
@@ -759,5 +765,558 @@ test('Auth verification: workspaceRepository getStorageStatus reports authentica
   }
 });
 
+test('Stage F2: Adversarial RBAC blocks privilege escalation, silent measurement tampering, raw edits by Analyst, spoofing, cross-org payloads, and mid-session revocation', async () => {
+  const backend = new InMemoryTestWorkspaceBackend();
+  backend.seedMembership({ userId: 'u-admin', organisationId: 'org-sec', role: 'Administrator', status: 'active' });
+  backend.seedMembership({ userId: 'u-collector', organisationId: 'org-sec', role: 'Data Collector', status: 'active' });
+  backend.seedMembership({ userId: 'u-analyst', organisationId: 'org-sec', role: 'Data Analyst', status: 'active' });
+  backend.seedMembership({ userId: 'u-reviewer', organisationId: 'org-sec', role: 'Reviewer', status: 'active' });
+  backend.seedMembership({ userId: 'u-other', organisationId: 'org-other', role: 'Administrator', status: 'active' });
 
+  const { app } = createServerApp({
+    supabaseConfigOverride: TEST_CONFIG,
+    workspaceBackend: backend,
+    verifyTokenOverride: async (authHeader) => {
+      if (authHeader === 'Bearer tok-admin') return { ok: true, user: { id: 'u-admin', email: 'admin@sec.test' }, token: 'tok-admin' };
+      if (authHeader === 'Bearer tok-col') return { ok: true, user: { id: 'u-collector', email: 'col@sec.test' }, token: 'tok-col' };
+      if (authHeader === 'Bearer tok-ana') return { ok: true, user: { id: 'u-analyst', email: 'ana@sec.test' }, token: 'tok-ana' };
+      if (authHeader === 'Bearer tok-rev') return { ok: true, user: { id: 'u-reviewer', email: 'rev@sec.test' }, token: 'tok-rev' };
+      if (authHeader === 'Bearer tok-other') return { ok: true, user: { id: 'u-other', email: 'other@other.test' }, token: 'tok-other' };
+      return { ok: false, status: 401, error: 'Unauthorized' };
+    },
+  });
+
+  const basePayload = {
+    organisation: { id: 'org-sec', name: 'Security Test Air' },
+    users: [{ id: 'u-admin', role: 'Administrator' }],
+    settings: { requireVerifiedCalibration: true },
+    stationIntegrationSettings: { mode: 'manual' },
+    surveys: [{ id: 'srv-1', name: 'Survey 1' }],
+    samplingPlans: { 'srv-1': { confidenceLevel: 95 } },
+    devices: [{ id: 'dev-1', model: 'Scale X' }],
+    calibrationRecords: [{ id: 'cal-1', verified: true }],
+    smartStations: [{ id: 'st-1', name: 'Gate A' }],
+    checklistBySurvey: { 'srv-1': [] },
+    reports: [{ id: 'rep-1', title: 'Initial Report' }],
+    issueOverrides: [],
+    representativenessReviews: [],
+    passengerMeasurements: [{ id: 'pm-1', measuredMassKg: 78.4 }],
+    baggageMeasurements: [{ id: 'bm-1', measuredMassKg: 18.2 }],
+    auditEvents: [
+      { id: 'aud-1', action: 'workspace_created', actorId: 'u-admin', actorRole: 'Administrator' },
+    ],
+  };
+
+  await withServer(app, async (base) => {
+    const put = (token: string, expectedRevision: number, payload: unknown, extra: Record<string, unknown> = {}) =>
+      fetch(`${base}/api/workspace`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organisationId: 'org-sec',
+          expectedRevision,
+          schemaVersion: 2,
+          payload,
+          ...extra,
+        }),
+      });
+
+    // Seed revision 1 as Administrator
+    const init = await put('tok-admin', 0, basePayload);
+    assert.equal(init.status, 200);
+    assert.equal(((await init.json()) as { revision: number }).revision, 1);
+
+    // 1. Spoofed updatedBy, actorId, or role rejected with 403 even for Administrator
+    assert.equal((await put('tok-admin', 1, basePayload, { updatedBy: 'u-other' })).status, 403);
+    assert.equal((await put('tok-admin', 1, basePayload, { actorId: 'u-other' })).status, 403);
+    assert.equal((await put('tok-admin', 1, basePayload, { role: 'Reviewer' })).status, 403);
+
+    // 2. Cross-organisation payload.organisation.id mismatch rejected with 403
+    const mismatchRes = await put('tok-admin', 1, {
+      ...basePayload,
+      organisation: { id: 'org-other', name: 'Spoofed Org' },
+    });
+    assert.equal(mismatchRes.status, 403);
+
+    // 3. Reviewer is strictly read-only
+    assert.equal((await put('tok-rev', 1, basePayload)).status, 403);
+
+    // 4. Data Collector cannot modify protected sections or silently overwrite/delete existing measurements
+    const collectorForbiddenMutations = [
+      { ...basePayload, organisation: { id: 'org-sec', name: 'Renamed' } },
+      { ...basePayload, users: [{ id: 'u-collector', role: 'Administrator' }] },
+      { ...basePayload, settings: { requireVerifiedCalibration: false } },
+      { ...basePayload, surveys: [] },
+      { ...basePayload, samplingPlans: { 'srv-1': { confidenceLevel: 90 } } },
+      { ...basePayload, devices: [] },
+      { ...basePayload, calibrationRecords: [] },
+      { ...basePayload, reports: [] },
+      { ...basePayload, auditEvents: [] },
+      { ...basePayload, passengerMeasurements: [] }, // deletion
+      { ...basePayload, passengerMeasurements: [{ id: 'pm-1', measuredMassKg: 99.9 }] }, // overwrite
+      { ...basePayload, baggageMeasurements: [] }, // deletion
+      { ...basePayload, baggageMeasurements: [{ id: 'bm-1', measuredMassKg: 25.0 }] }, // overwrite
+    ];
+    for (const mutated of collectorForbiddenMutations) {
+      const res = await put('tok-col', 1, mutated);
+      assert.equal(res.status, 403, 'Expected 403 for forbidden Data Collector mutation');
+    }
+
+    // Data Collector CAN append a brand-new measurement without altering historical rows
+    const collectorAppend = await put('tok-col', 1, {
+      ...basePayload,
+      passengerMeasurements: [...basePayload.passengerMeasurements, { id: 'pm-2', measuredMassKg: 81.0 }],
+      baggageMeasurements: [...basePayload.baggageMeasurements, { id: 'bm-2', measuredMassKg: 14.5 }],
+      auditEvents: [
+        ...basePayload.auditEvents,
+        { id: 'aud-2', action: 'measurement_appended', actorId: 'u-collector', actorRole: 'Data Collector' },
+      ],
+    });
+    assert.equal(collectorAppend.status, 200);
+    assert.equal(((await collectorAppend.json()) as { revision: number }).revision, 2);
+
+    const rev2Payload = {
+      ...basePayload,
+      passengerMeasurements: [...basePayload.passengerMeasurements, { id: 'pm-2', measuredMassKg: 81.0 }],
+      baggageMeasurements: [...basePayload.baggageMeasurements, { id: 'bm-2', measuredMassKg: 14.5 }],
+      auditEvents: [
+        ...basePayload.auditEvents,
+        { id: 'aud-2', action: 'measurement_appended', actorId: 'u-collector', actorRole: 'Data Collector' },
+      ],
+    };
+
+    // 5. Data Analyst cannot modify raw measurements, devices, calibrationRecords, smartStations, auditEvents, or delete surveys
+    const analystForbiddenMutations = [
+      { ...rev2Payload, passengerMeasurements: [...rev2Payload.passengerMeasurements, { id: 'pm-3', measuredMassKg: 70 }] },
+      { ...rev2Payload, baggageMeasurements: [] },
+      { ...rev2Payload, devices: [] },
+      { ...rev2Payload, calibrationRecords: [] },
+      { ...rev2Payload, smartStations: [] },
+      { ...rev2Payload, surveys: [] }, // deletion
+      { ...rev2Payload, auditEvents: [{ id: 'aud-1', action: 'tampered', actorId: 'u-admin', actorRole: 'Administrator' }, rev2Payload.auditEvents[1]] },
+    ];
+    for (const mutated of analystForbiddenMutations) {
+      const res = await put('tok-ana', 2, mutated);
+      assert.equal(res.status, 403, 'Expected 403 for forbidden Data Analyst mutation');
+    }
+
+    // Data Analyst CAN update samplingPlans and reports while leaving raw data intact
+    const analystOk = await put('tok-ana', 2, {
+      ...rev2Payload,
+      samplingPlans: { 'srv-1': { confidenceLevel: 95, targetNote: 'Updated plan' } },
+      reports: [...rev2Payload.reports, { id: 'rep-2', title: 'Draft Analysis' }],
+    });
+    assert.equal(analystOk.status, 200);
+    assert.equal(((await analystOk.json()) as { revision: number }).revision, 3);
+
+    // 6. Mid-session membership revocation immediately blocks GET and PUT
+    backend.seedMembership({ userId: 'u-collector', organisationId: 'org-sec', role: 'Data Collector', status: 'revoked' });
+    const revokedGet = await fetch(`${base}/api/workspace?organisationId=org-sec`, {
+      headers: { Authorization: 'Bearer tok-col' },
+    });
+    assert.equal(revokedGet.status, 403);
+    const revokedPut = await put('tok-col', 3, rev2Payload);
+    assert.equal(revokedPut.status, 403);
+  });
+});
+
+test('Stage F2: validateAuditEventAppend blocks impersonation, role spoofing, cross-org writes, and unlinked corrections', () => {
+  // Actor impersonation
+  const spoofActor = validateAuditEventAppend('u-real', 'Data Collector', 'org-1', {
+    organisationId: 'org-1',
+    actorId: 'u-admin',
+    action: 'measurement_created',
+    entityType: 'passenger_measurement',
+    entityId: 'pm-1',
+  });
+  assert.equal(spoofActor.ok, false);
+  if (!spoofActor.ok) assert.equal(spoofActor.status, 403);
+
+  // Role spoofing
+  const spoofRole = validateAuditEventAppend('u-real', 'Data Collector', 'org-1', {
+    organisationId: 'org-1',
+    actorRole: 'Administrator',
+    action: 'measurement_created',
+    entityType: 'passenger_measurement',
+    entityId: 'pm-1',
+  });
+  assert.equal(spoofRole.ok, false);
+  if (!spoofRole.ok) assert.equal(spoofRole.status, 403);
+
+  // Cross-org rejection
+  const crossOrg = validateAuditEventAppend('u-real', 'Data Collector', 'org-1', {
+    organisationId: 'org-2',
+    action: 'measurement_created',
+    entityType: 'passenger_measurement',
+    entityId: 'pm-1',
+  });
+  assert.equal(crossOrg.ok, false);
+  if (!crossOrg.ok) assert.equal(crossOrg.status, 403);
+
+  // Correction without reference or reason
+  const missingRef = validateAuditEventAppend('u-real', 'Survey Manager', 'org-1', {
+    organisationId: 'org-1',
+    action: 'measurement_corrected',
+    entityType: 'passenger_measurement',
+    entityId: 'pm-1',
+  });
+  assert.equal(missingRef.ok, false);
+  if (!missingRef.ok) assert.equal(missingRef.status, 400);
+
+  const missingReason = validateAuditEventAppend('u-real', 'Survey Manager', 'org-1', {
+    organisationId: 'org-1',
+    action: 'report_override',
+    entityType: 'report',
+    entityId: 'rep-1',
+    correctionOfEventId: 'aud-1',
+  });
+  assert.equal(missingReason.ok, false);
+  if (!missingReason.ok) assert.equal(missingReason.status, 400);
+
+  // Valid correction event derives authoritative UTC timestamp and verified actor/role
+  const valid = validateAuditEventAppend('u-real', 'Survey Manager', 'org-1', {
+    organisationId: 'org-1',
+    action: 'measurement_corrected',
+    entityType: 'passenger_measurement',
+    entityId: 'pm-1',
+    correctionOfEventId: 'aud-1',
+    correctionReason: 'Scale zero-offset transcription fix',
+  });
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.event.actorId, 'u-real');
+    assert.equal(valid.event.actorRole, 'Survey Manager');
+    assert.equal(valid.event.correctionOfEventId, 'aud-1');
+    assert.ok(!Number.isNaN(Date.parse(valid.event.occurredAt)));
+  }
+});
+
+test('Stage F2: SQL migration enforces section RBAC, append-only audit triggers, last-admin guard, and least-privilege grants', () => {
+  const migrationPath = resolve(
+    process.cwd(),
+    'supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql'
+  );
+  const sql = readFileSync(migrationPath, 'utf8').toLowerCase();
+
+  assert.ok(sql.includes('validate_workspace_section_permissions'));
+  assert.ok(sql.includes('enforce_audit_event_integrity'));
+  assert.ok(sql.includes('prevent_audit_event_mutation'));
+  assert.ok(sql.includes('protect_last_org_administrator'));
+  assert.ok(sql.includes('before update or delete on public.audit_events'));
+  assert.ok(sql.includes('before insert on public.audit_events'));
+  assert.ok(sql.includes('before update or delete on public.organisation_memberships'));
+  assert.ok(sql.includes('revoke all on function public.save_workspace_snapshot_optimistic'));
+  assert.ok(sql.includes('from public, anon'));
+  assert.ok(sql.includes('revoke all on public.workspace_snapshots from public, anon'));
+  assert.ok(sql.includes('revoke insert, update, delete on public.workspace_snapshots from authenticated'));
+  assert.ok(sql.includes('revoke all on public.station_telemetry_events from public, anon'));
+  assert.ok(sql.includes('revoke insert, update, delete on public.station_telemetry_events from authenticated'));
+  assert.ok(sql.includes('revoke all on public.audit_events from public, anon'));
+  assert.ok(sql.includes('revoke update, delete on public.audit_events from authenticated'));
+});
+
+test('Stage F5: Cookie session single-flight refresh retries once on 401 and calls onSessionExpired on failure', async () => {
+  __resetRefreshStateForTests();
+  const originalFetch = globalThis.fetch;
+  let refreshCalls = 0;
+  let revisionAttempts = 0;
+  let expiredCalls = 0;
+
+  // Case 1: Concurrent 401s coalesce into ONE refresh call, then retry original requests once
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes('/api/auth/refresh')) {
+      refreshCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(JSON.stringify({ authenticated: true, user: { id: 'u1', email: 'u1@air.test' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('/api/workspace/revision')) {
+      revisionAttempts += 1;
+      if (revisionAttempts <= 2) {
+        return new Response(JSON.stringify({ error: 'Token expired' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ organisationId: 'org-a', revision: 7 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'Unexpected' }), { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const repo = createWorkspaceRepository({
+      mode: 'production',
+      organisationId: 'org-a',
+      useCookieSession: true,
+      onSessionExpired: () => {
+        expiredCalls += 1;
+      },
+    });
+    const [r1, r2] = await Promise.all([
+      repo.checkWorkspaceRevision(),
+      repo.checkWorkspaceRevision(),
+    ]);
+    assert.equal(refreshCalls, 1, 'Concurrent 401 responses must trigger only one refresh request');
+    assert.equal(r1.revision, 7);
+    assert.equal(r2.revision, 7);
+    assert.equal(expiredCalls, 0);
+
+    // Case 2: Failed refresh triggers onSessionExpired with zero retry loops
+    __resetRefreshStateForTests();
+    refreshCalls = 0;
+    let loadAttempts = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/auth/refresh')) {
+        refreshCalls += 1;
+        return new Response(JSON.stringify({ error: 'Refresh revoked' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/workspace')) {
+        loadAttempts += 1;
+        return new Response(JSON.stringify({ error: 'Unauthorized' }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'Unexpected' }), { status: 500 });
+    }) as typeof fetch;
+
+    const failed = await repo.loadWorkspace();
+    assert.equal(failed.ok, false);
+    assert.equal(loadAttempts, 1, 'Must not retry original request when refresh fails');
+    assert.equal(refreshCalls, 1);
+    assert.equal(expiredCalls, 1);
+  } finally {
+    __resetRefreshStateForTests();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Stage F5: Logout invokes Supabase session revocation and clears both HttpOnly cookies', async () => {
+  const revokedTokens: string[] = [];
+  const { app } = createServerApp({
+    supabaseConfigOverride: TEST_CONFIG,
+    revokeOverride: async (token) => {
+      revokedTokens.push(token);
+      return { ok: true };
+    },
+  });
+
+  await withServer(app, async (base) => {
+    const res = await fetch(`${base}/api/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Cookie: 'dw_access_token=tok_live_123; dw_refresh_token=ref_live_456',
+      },
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      authenticated: boolean;
+      loggedOut: boolean;
+      revokedOnProvider: boolean;
+    };
+    assert.equal(body.authenticated, false);
+    assert.equal(body.loggedOut, true);
+    assert.equal(body.revokedOnProvider, true);
+    assert.deepEqual(revokedTokens, ['tok_live_123']);
+
+    const setCookies = res.headers.getSetCookie();
+    assert.ok(setCookies.some((c) => c.startsWith('dw_access_token=;') && c.includes('Max-Age=0') && c.includes('HttpOnly')));
+    assert.ok(setCookies.some((c) => c.startsWith('dw_refresh_token=;') && c.includes('Max-Age=0') && c.includes('HttpOnly')));
+  });
+});
+
+test('Stage F5: Multi-org station registry enforces per-station auth, blocks cross-org spoofing, scopes events, and isolates dead-letter retry', async () => {
+  const registry = parseStationRegistryEnv(
+    JSON.stringify({
+      'STN-ORG-A': { organisationId: 'org-a', apiKey: 'key_org_a_secret_1234567890' },
+      'STN-ORG-B': { organisationId: 'org-b', apiKey: 'key_org_b_secret_0987654321' },
+    })
+  );
+  assert.equal(registry.length, 2);
+
+  const backend = new InMemoryTestWorkspaceBackend();
+  backend.seedMembership({ userId: 'u-a', organisationId: 'org-a', role: 'Administrator', status: 'active' });
+  backend.seedMembership({ userId: 'u-b', organisationId: 'org-b', role: 'Administrator', status: 'active' });
+
+  let failPersistForA = true;
+  const persistedKeys: string[] = [];
+
+  const { app, store } = createServerApp({
+    supabaseConfigOverride: TEST_CONFIG,
+    workspaceBackend: backend,
+    stationRegistry: registry,
+    telemetryRetryOptions: { maxRetries: 1, baseDelayMs: 1 },
+    verifyTokenOverride: async (authHeader) => {
+      if (authHeader === 'Bearer tok-a') return { ok: true, user: { id: 'u-a', email: 'a@org.test' }, token: 'tok-a' };
+      if (authHeader === 'Bearer tok-b') return { ok: true, user: { id: 'u-b', email: 'b@org.test' }, token: 'tok-b' };
+      return { ok: false, status: 401, error: 'Unauthorized' };
+    },
+    onTelemetryPersist: async (record) => {
+      if (record.organisationId === 'org-a' && failPersistForA) {
+        throw new Error('simulated DB outage for org-a');
+      }
+      persistedKeys.push(`${record.organisationId}:${record.idempotencyKey || record.seq}`);
+      return { ok: true, duplicate: false };
+    },
+  });
+
+  await withServer(app, async (base) => {
+    // 1. Mismatched per-station credential rejected with 401
+    const badCred = await fetch(`${base}/api/v1/stations/measurements`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Station-Api-Key': 'key_org_b_secret_0987654321',
+      },
+      body: JSON.stringify({
+        stationId: 'STN-ORG-A',
+        idempotencyKey: 'A-BAD-1',
+        combinedMassKg: 79.2,
+      }),
+    });
+    assert.equal(badCred.status, 401);
+
+    // 2. Spoofed cross-org organisationId rejected with 403 even with valid station key
+    const spoofedOrg = await fetch(`${base}/api/v1/stations/measurements`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Station-Api-Key': 'key_org_a_secret_1234567890',
+      },
+      body: JSON.stringify({
+        stationId: 'STN-ORG-A',
+        organisationId: 'org-b',
+        idempotencyKey: 'A-SPOOF-1',
+        combinedMassKg: 79.2,
+      }),
+    });
+    assert.equal(spoofedOrg.status, 403);
+    const spoofBody = (await spoofedOrg.json()) as { persistenceStatus?: string };
+    assert.equal(spoofBody.persistenceStatus, 'unscoped_rejected');
+
+    // 3. Valid ingest for org-a (fails persistence -> dead-letter queue) and org-b (succeeds)
+    const okA = await fetch(`${base}/api/v1/stations/measurements`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Station-Api-Key': 'key_org_a_secret_1234567890',
+      },
+      body: JSON.stringify({
+        stationId: 'STN-ORG-A',
+        idempotencyKey: 'A-1',
+        combinedMassKg: 82.5,
+      }),
+    });
+    assert.equal(okA.status, 201);
+    assert.equal(((await okA.json()) as { persistenceStatus: string }).persistenceStatus, 'queued');
+
+    // Duplicate returns 409 + persistenceStatus='duplicate'
+    const dupA = await fetch(`${base}/api/v1/stations/measurements`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Station-Api-Key': 'key_org_a_secret_1234567890',
+      },
+      body: JSON.stringify({
+        stationId: 'STN-ORG-A',
+        idempotencyKey: 'A-1',
+        combinedMassKg: 82.5,
+      }),
+    });
+    assert.equal(dupA.status, 409);
+    assert.equal(((await dupA.json()) as { persistenceStatus: string }).persistenceStatus, 'duplicate');
+
+    const okB = await fetch(`${base}/api/v1/stations/measurements`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Station-Api-Key': 'key_org_b_secret_0987654321',
+      },
+      body: JSON.stringify({
+        stationId: 'STN-ORG-B',
+        idempotencyKey: 'B-1',
+        combinedMassKg: 74.1,
+      }),
+    });
+    assert.equal(okB.status, 201);
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 4. Org-scoped event reads strictly isolate org-a from org-b
+    const eventsA = await fetch(`${base}/api/stations/events?organisationId=org-a&since=0`, {
+      headers: { Authorization: 'Bearer tok-a' },
+    });
+    assert.equal(eventsA.status, 200);
+    const bodyA = (await eventsA.json()) as { events: Array<{ stationId: string }> };
+    assert.equal(bodyA.events.length, 1);
+    assert.equal(bodyA.events[0].stationId, 'STN-ORG-A');
+
+    const crossRead = await fetch(`${base}/api/stations/events?organisationId=org-b&since=0`, {
+      headers: { Authorization: 'Bearer tok-a' },
+    });
+    assert.equal(crossRead.status, 403);
+
+    // 5. Dead-letter queue is org-scoped and retry recovers org-a after DB recovers
+    const dlA = await fetch(`${base}/api/stations/dead-letter?organisationId=org-a`, {
+      headers: { Authorization: 'Bearer tok-a' },
+    });
+    const dlABody = (await dlA.json()) as { deadLetters: Array<{ organisationId: string; idempotencyKey: string }> };
+    assert.equal(dlABody.deadLetters.length, 1);
+    assert.equal(dlABody.deadLetters[0].idempotencyKey, 'A-1');
+
+    const dlB = await fetch(`${base}/api/stations/dead-letter?organisationId=org-b`, {
+      headers: { Authorization: 'Bearer tok-b' },
+    });
+    const dlBBody = (await dlB.json()) as { deadLetters: unknown[] };
+    assert.equal(dlBBody.deadLetters.length, 0);
+
+    failPersistForA = false;
+    const retryA = await fetch(`${base}/api/stations/dead-letter/retry`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer tok-a',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ organisationId: 'org-a' }),
+    });
+    assert.equal(retryA.status, 200);
+    const retryBody = (await retryA.json()) as {
+      result: { attempted: number; succeeded: number; failed: number };
+      status: { deadLetterCount: number };
+    };
+    assert.equal(retryBody.result.attempted, 1);
+    assert.equal(retryBody.result.succeeded, 1);
+    assert.equal(retryBody.result.failed, 0);
+    assert.equal(retryBody.status.deadLetterCount, 0);
+    assert.ok(persistedKeys.includes('org-a:A-1'));
+    assert.ok(persistedKeys.includes('org-b:B-1'));
+
+    // 6. Restart restore preserves seq, idempotencyKey, and strict org isolation
+    const restartedStore = new StationGatewayStore();
+    for (const r of registry) restartedStore.registerTrustedStation(r);
+    for (const ev of store.getEventsSince(0)) {
+      restartedStore.restorePersistedEvent({
+        seq: ev.seq,
+        kind: ev.kind,
+        stationId: ev.stationId,
+        organisationId: ev.stationId === 'STN-ORG-A' ? 'org-a' : 'org-b',
+        idempotencyKey: typeof ev.payload.idempotencyKey === 'string' ? ev.payload.idempotencyKey : null,
+        payload: ev.payload,
+        receivedAt: ev.receivedAt,
+      });
+    }
+    assert.equal(restartedStore.getEventsSince(0, 'org-a').length, 1);
+    assert.equal(restartedStore.getEventsSince(0, 'org-b').length, 1);
+  });
+});
 

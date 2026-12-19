@@ -299,11 +299,19 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
     `General descriptive confidence interval (${effectiveConfidence}% Student's t, unadjusted SE = SD / √n): assumes independent passenger sampling; kept strictly separate from regulatory threshold decisions.`
   );
   limitations.push(
-    `EASA GM2 achieved relative accuracy (${sufficiency.easaRelativeAccuracy.formula}): ${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% threshold (${sufficiency.easaRelativeAccuracy.thresholdMet ? 'met' : 'not met'}).`
+    `EASA GM2 achieved relative accuracy (${sufficiency.easaRelativeAccuracy.formula}) — All-Adult: ${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.easaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.easaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% (${sufficiency.easaRelativeAccuracy.thresholdMet ? 'met' : 'not met'}) | Male: ${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.maleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.maleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% (${sufficiency.maleEasaRelativeAccuracy.thresholdMet ? 'met' : 'not met'}) | Female: ${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct !== null ? `${sufficiency.femaleEasaRelativeAccuracy.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.femaleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}% (${sufficiency.femaleEasaRelativeAccuracy.thresholdMet ? 'met' : 'not met'}).`
   );
   limitations.push(sufficiency.unadjustedClusterLimitation);
+  const ratioWeightedDesc =
+    sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== null &&
+    sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== undefined
+      ? `Ratio-weighted all-adult mean: ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg (rounded ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg, status: ${sufficiency.allAdultRatioAssessment.ratioWeightedStatus ?? 'N/A'}) vs pooled adult mean ${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== null && sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== undefined ? `${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg.toFixed(2)} kg` : 'N/A'}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== null && sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== undefined ? ` (delta ${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg >= 0 ? '+' : ''}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg.toFixed(2)} kg)` : ''}`
+      : `Ratio-weighted all-adult mean: Unavailable (${sufficiency.allAdultRatioAssessment.ratioWeightedStatus ?? 'Unavailable'})`;
   limitations.push(
-    `All-adult ratio assessment (${sufficiency.allAdultRatioAssessment.regulatoryRef}): ${sufficiency.allAdultRatioAssessment.modeLabel} — ${sufficiency.allAdultRatioAssessment.statusLabel}.`
+    `All-adult ratio assessment (${sufficiency.allAdultRatioAssessment.regulatoryRef}): ${sufficiency.allAdultRatioAssessment.modeLabel} — ${sufficiency.allAdultRatioAssessment.statusLabel}. ${ratioWeightedDesc}. Evidence source: ${sufficiency.allAdultRatioAssessment.evidenceSourceType ?? 'standard_reference'}, distinct flight instances: ${sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount ?? sufficiency.allAdultRatioAssessment.representativeFlightCount ?? 0}, verified: ${sufficiency.allAdultRatioAssessment.evidenceVerified ? 'yes' : 'no'}.`
+  );
+  limitations.push(
+    `Aircraft-seat applicability: ${sufficiency.aircraftApplicability.smallAeroplaneBandLabel}; all-adult revised average (30+ rule): ${sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'permitted' : 'not permitted'}; passenger sample floor (separate 40-seat / 50× rule): ${sufficiency.aircraftApplicability.passengerSampleFloorRule}.`
   );
   if (sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey') {
     limitations.push(
