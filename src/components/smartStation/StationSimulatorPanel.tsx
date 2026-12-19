@@ -33,6 +33,7 @@ import {
 } from '../../station/loadCell';
 import { validateStationMeasurementCapture } from '../../station/validation';
 import { PhysicalStationTwin } from './PhysicalStationTwin';
+import { TelemetryConnectionStrip, TelemetryPulseDot } from './TelemetryPulseDot';
 
 type WorkflowStep =
   | 'STANDBY'
@@ -87,6 +88,7 @@ export const StationSimulatorPanel: React.FC<{
 }> = ({ selectedStationId, onSelectStationId }) => {
   const {
     state,
+    serverReadiness,
     ingestStationMeasurement,
     recordStationSamplingOutcome,
     updateSmartStation,
@@ -414,20 +416,43 @@ export const StationSimulatorPanel: React.FC<{
     }
   };
 
-  // Stability waveform SVG points
-  const chartPoints = useMemo(() => {
-    if (loadSamples.length < 2) return '';
+  const flightsById = useMemo(() => {
+    const map = new Map<string, { flightNumber: string; routeCode: string }>();
+    for (const f of state.flights) {
+      map.set(f.id, { flightNumber: f.flightNumber, routeCode: f.routeCode });
+    }
+    return map;
+  }, [state.flights]);
+
+  const pendingQueueCount = useMemo(
+    () =>
+      state.stationQueue.filter(
+        (q) =>
+          q.stationId === station.stationId &&
+          (q.status === 'Pending' || q.status === 'Retrying')
+      ).length,
+    [state.stationQueue, station.stationId]
+  );
+
+  // Stability waveform SVG points + last sample marker coordinates
+  const chartData = useMemo(() => {
+    if (loadSamples.length < 2) return { points: '', lastX: 0, lastY: 0 };
     const minM = Math.min(...loadSamples.map((s) => s.totalKg)) - 1;
     const maxM = Math.max(...loadSamples.map((s) => s.totalKg)) + 1;
     const span = Math.max(2, maxM - minM);
     const maxT = loadSamples[loadSamples.length - 1].timestampMs || 1;
-    return loadSamples
+    let lastX = 0;
+    let lastY = 0;
+    const points = loadSamples
       .map((s) => {
         const x = (s.timestampMs / maxT) * 320;
         const y = 80 - ((s.totalKg - minM) / span) * 68;
+        lastX = x;
+        lastY = y;
         return `${x.toFixed(1)},${y.toFixed(1)}`;
       })
       .join(' ');
+    return { points, lastX, lastY };
   }, [loadSamples]);
 
   return (
@@ -467,6 +492,26 @@ export const StationSimulatorPanel: React.FC<{
           <span>Controlled Reset</span>
         </button>
       </div>
+
+      {/* Real-Time Telemetry Channel Status Strip & Gate Switcher */}
+      <TelemetryConnectionStrip
+        station={station}
+        allStations={state.smartStations}
+        onSelectStation={(id) => {
+          onSelectStationId(id);
+          handleResetSession();
+        }}
+        serverReadiness={serverReadiness}
+        simulateOffline={simulateOffline}
+        isMeasuring={step === 'SCANNED_SELECTED' || step === 'WEIGHED'}
+        hasLoadFault={Boolean(
+          stabilityEval?.bagOverhang ||
+            stabilityEval?.overload ||
+            stabilityEval?.sensorDisconnected
+        )}
+        pendingQueueCount={pendingQueueCount}
+        flightsById={flightsById}
+      />
 
       {/* Physical Station Digital Twin */}
       <PhysicalStationTwin
@@ -712,8 +757,13 @@ export const StationSimulatorPanel: React.FC<{
           {stabilityEval && (
             <div className="mt-3 rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-[#172B3A]">
-                  10 Hz Load-Cell Stability Window ({stabilityEval.elapsedMs} ms · {stabilityEval.sampleCount} samples)
+                <span className="inline-flex items-center gap-2 font-semibold text-[#172B3A]">
+                  <TelemetryPulseDot
+                    tone={stabilityEval.stable ? 'live' : 'fault'}
+                  />
+                  <span>
+                    10 Hz Load-Cell Stability Window ({stabilityEval.elapsedMs} ms · {stabilityEval.sampleCount} samples)
+                  </span>
                 </span>
                 <span
                   className={`font-mono font-semibold ${
@@ -723,13 +773,27 @@ export const StationSimulatorPanel: React.FC<{
                   {stabilityEval.status.toUpperCase()} · spread {stabilityEval.spreadKg.toFixed(2)} kg
                 </span>
               </div>
-              {chartPoints && (
+              {chartData.points && (
                 <svg viewBox="0 0 320 88" className="mt-2 h-20 w-full rounded border border-[#E2E8F0] bg-white">
                   <polyline
                     fill="none"
                     stroke={stabilityEval.stable ? '#2463A6' : '#DC2626'}
                     strokeWidth="2"
-                    points={chartPoints}
+                    points={chartData.points}
+                  />
+                  <circle
+                    cx={chartData.lastX}
+                    cy={chartData.lastY}
+                    r="6"
+                    fill={stabilityEval.stable ? '#2463A6' : '#DC2626'}
+                    opacity="0.25"
+                    className="motion-safe:animate-pulse"
+                  />
+                  <circle
+                    cx={chartData.lastX}
+                    cy={chartData.lastY}
+                    r="3"
+                    fill={stabilityEval.stable ? '#10B981' : '#DC2626'}
                   />
                 </svg>
               )}

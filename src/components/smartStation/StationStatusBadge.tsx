@@ -1,5 +1,6 @@
 import React from 'react';
 import type { SmartStationStatus } from '../../types/domain';
+import { TelemetryPulseDot, type TelemetryPulseTone } from './TelemetryPulseDot';
 
 const STATUS_STYLES: Record<SmartStationStatus, string> = {
   ONLINE: 'border-emerald-200 bg-emerald-50 text-emerald-800',
@@ -11,14 +12,14 @@ const STATUS_STYLES: Record<SmartStationStatus, string> = {
   MAINTENANCE: 'border-amber-300 bg-amber-50 text-amber-900',
 };
 
-const DOT_STYLES: Record<SmartStationStatus, string> = {
-  ONLINE: 'bg-emerald-500',
-  OFFLINE: 'bg-slate-400',
-  MEASURING: 'bg-amber-500 animate-pulse',
-  'WAITING FOR PASSENGER': 'bg-sky-500',
-  SYNCHRONISING: 'bg-blue-500 animate-pulse',
-  ERROR: 'bg-rose-600',
-  MAINTENANCE: 'bg-amber-600',
+const TONE_BY_STATUS: Record<SmartStationStatus, TelemetryPulseTone> = {
+  ONLINE: 'live',
+  OFFLINE: 'offline',
+  MEASURING: 'measuring',
+  'WAITING FOR PASSENGER': 'simulator',
+  SYNCHRONISING: 'syncing',
+  ERROR: 'fault',
+  MAINTENANCE: 'offline',
 };
 
 export const StationStatusBadge: React.FC<{ status: SmartStationStatus }> = ({ status }) => {
@@ -26,7 +27,7 @@ export const StationStatusBadge: React.FC<{ status: SmartStationStatus }> = ({ s
     <span
       className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] font-semibold tracking-wide whitespace-nowrap ${STATUS_STYLES[status]}`}
     >
-      <span className={`h-1.5 w-1.5 rounded-full ${DOT_STYLES[status]}`} />
+      <TelemetryPulseDot tone={TONE_BY_STATUS[status]} />
       <span>{status}</span>
     </span>
   );

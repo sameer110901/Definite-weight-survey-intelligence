@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Cpu, ScanLine, Scale } from 'lucide-react';
 import type { SmartStation } from '../../types/domain';
 import { StationStatusBadge } from './StationStatusBadge';
+import { TelemetryPulseDot, type TelemetryPulseTone } from './TelemetryPulseDot';
 
 interface PhysicalStationTwinProps {
   station: SmartStation;
@@ -40,6 +41,39 @@ export const PhysicalStationTwin: React.FC<PhysicalStationTwinProps> = ({
       : '#0EA5E9';
 
   const cellTotal = cornerLoadsKg.reduce((a, b) => a + b, 0) || 1;
+  const isOffline =
+    station.connectivityStatus === 'Offline' || station.operationalStatus === 'OFFLINE';
+  const hasDeckFault = !station.sensorConnected || bagOverhang || overload;
+  const consoleTone: TelemetryPulseTone = isOffline
+    ? 'offline'
+    : hasDeckFault || station.operationalStatus === 'ERROR'
+    ? 'fault'
+    : station.operationalStatus === 'MEASURING'
+    ? 'measuring'
+    : station.operationalStatus === 'SYNCHRONISING'
+    ? 'syncing'
+    : station.simulated
+    ? 'simulator'
+    : 'live';
+  const loadCellTone: TelemetryPulseTone = !station.sensorConnected
+    ? 'fault'
+    : bagOverhang || overload
+    ? 'fault'
+    : isOffline
+    ? 'offline'
+    : station.operationalStatus === 'MEASURING'
+    ? 'measuring'
+    : liveWeightKg >= station.stabilityConfig.minLoadKg
+    ? 'live'
+    : 'simulator';
+  const railPulseClass =
+    !isOffline &&
+    (hasDeckFault ||
+      station.operationalStatus === 'ERROR' ||
+      station.operationalStatus === 'MEASURING' ||
+      station.operationalStatus === 'SYNCHRONISING')
+      ? 'motion-safe:animate-pulse'
+      : '';
 
   return (
     <div className="rounded-lg border border-[#E2E8F0] bg-white">
@@ -108,9 +142,10 @@ export const PhysicalStationTwin: React.FC<PhysicalStationTwinProps> = ({
                     <ScanLine className="h-4 w-4 text-sky-400" />
                     <span>UPRIGHT KIOSK CONSOLE</span>
                   </div>
-                  <span className="font-mono text-[11px] text-slate-400">
-                    {station.simulated ? 'SIMULATOR' : 'HARDWARE'}
-                  </span>
+                  <div className="flex items-center gap-2 font-mono text-[11px] text-slate-300">
+                    <TelemetryPulseDot tone={consoleTone} />
+                    <span>{station.simulated ? 'SIMULATOR' : 'HARDWARE'}</span>
+                  </div>
                 </div>
 
                 {/* Live Passenger Touchscreen */}
@@ -150,10 +185,8 @@ export const PhysicalStationTwin: React.FC<PhysicalStationTwinProps> = ({
               {/* Optical 2D BCBP Imager Window */}
               <div className="mt-3 flex items-center justify-between rounded border border-white/10 bg-[#0F2034] px-3 py-2 text-xs">
                 <div className="flex items-center gap-2">
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      station.scannerConnected ? 'bg-emerald-400' : 'bg-rose-500'
-                    }`}
+                  <TelemetryPulseDot
+                    tone={station.scannerConnected ? (isOffline ? 'offline' : 'live') : 'fault'}
                   />
                   <span className="text-slate-200">2D BCBP Optical Imager</span>
                 </div>
@@ -180,8 +213,16 @@ export const PhysicalStationTwin: React.FC<PhysicalStationTwinProps> = ({
               {/* Deck Box with LED border */}
               <div
                 className="relative rounded-lg border-4 bg-[#1E293B] p-4 text-white transition-colors"
-                style={{ borderColor: ledRailColor }}
+                style={{
+                  borderColor: ledRailColor,
+                  boxShadow: isOffline ? 'none' : `0 0 0 1px ${ledRailColor}40, 0 0 18px ${ledRailColor}30`,
+                }}
               >
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute -top-1 left-4 right-4 h-1 rounded-full ${railPulseClass}`}
+                  style={{ backgroundColor: ledRailColor }}
+                />
                 <div className="grid grid-cols-2 gap-3">
                   {[
                     { label: 'LC1 · Front-Left', val: cornerLoadsKg[0] },
@@ -195,8 +236,9 @@ export const PhysicalStationTwin: React.FC<PhysicalStationTwinProps> = ({
                         key={cell.label}
                         className="rounded border border-white/10 bg-[#0F172A]/90 px-3 py-2.5"
                       >
-                        <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                          {cell.label}
+                        <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400">
+                          <span>{cell.label}</span>
+                          <TelemetryPulseDot tone={loadCellTone} />
                         </div>
                         <div className="mt-1 flex items-baseline justify-between font-mono">
                           <span className="text-sm font-semibold tabular-nums text-white">

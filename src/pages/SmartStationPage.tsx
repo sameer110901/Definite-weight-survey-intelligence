@@ -13,6 +13,7 @@ import { StationSimulatorPanel } from '../components/smartStation/StationSimulat
 import { FlightIntelligencePanel } from '../components/smartStation/FlightIntelligencePanel';
 import { StationManagementDiagnosticsPanel } from '../components/smartStation/StationManagementDiagnosticsPanel';
 import { SyncAndIntegrationPanel } from '../components/smartStation/SyncAndIntegrationPanel';
+import { TelemetryPulseDot } from '../components/smartStation/TelemetryPulseDot';
 
 type StationSubTab =
   | 'overview'
@@ -62,7 +63,7 @@ const SUB_TABS: {
 export const SmartStationPage: React.FC<{ initialSubTab?: StationSubTab }> = ({
   initialSubTab = 'overview',
 }) => {
-  const { state } = useAppStore();
+  const { state, serverReadiness } = useAppStore();
   const [subTab, setSubTab] = useState<StationSubTab>(initialSubTab);
   const [selectedStationId, setSelectedStationId] = useState<string>(
     state.smartStations[0]?.stationId || ''
@@ -100,7 +101,17 @@ export const SmartStationPage: React.FC<{ initialSubTab?: StationSubTab }> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="flex items-center gap-1.5 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5">
+          <div className="flex items-center gap-2 rounded-md border border-[#E2E8F0] bg-white px-3 py-1.5">
+            <TelemetryPulseDot
+              tone={
+                onlineCount === 0
+                  ? 'offline'
+                  : serverReadiness?.inbound.configured &&
+                    state.stationIntegrationSettings.defaultOperatingMode !== 'SIMULATOR'
+                  ? 'live'
+                  : 'simulator'
+              }
+            />
             <Activity className="h-3.5 w-3.5 text-emerald-600" />
             <span className="font-mono font-semibold tabular-nums text-[#172B3A]">
               {onlineCount}/{state.smartStations.length}
@@ -141,7 +152,21 @@ export const SmartStationPage: React.FC<{ initialSubTab?: StationSubTab }> = ({
             >
               <Icon className="h-3.5 w-3.5 shrink-0" />
               <div>
-                <div className="font-semibold whitespace-nowrap">{t.label}</div>
+                <div className="flex items-center gap-1.5 font-semibold whitespace-nowrap">
+                  <span>{t.label}</span>
+                  {t.id === 'monitor' && onlineCount > 0 && (
+                    <TelemetryPulseDot
+                      tone={
+                        state.smartStations.some((s) => s.operationalStatus === 'MEASURING')
+                          ? 'measuring'
+                          : serverReadiness?.inbound.configured &&
+                            state.stationIntegrationSettings.defaultOperatingMode !== 'SIMULATOR'
+                          ? 'live'
+                          : 'simulator'
+                      }
+                    />
+                  )}
+                </div>
                 <div
                   className={`text-[10px] whitespace-nowrap ${
                     active ? 'text-slate-300' : 'text-[#64748B]'
