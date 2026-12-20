@@ -142,6 +142,24 @@ export function validateWorkspaceWritePermissions(
     };
   }
 
+  // STRICT: Embedded auditEvents immutability applies to ALL roles, INCLUDING Administrator.
+  // An Administrator manages organisation resources, but must never rewrite historical audit evidence.
+  if (
+    existingPayload &&
+    typeof existingPayload === 'object' &&
+    !preservesExistingById(
+      (existingPayload as Record<string, unknown>).auditEvents,
+      next.auditEvents,
+      true
+    )
+  ) {
+    return {
+      allowed: false,
+      forbiddenSections: ['auditEvents (mutation/deletion)'],
+      error: `Access denied: role '${role}' cannot modify or delete existing audit events.`,
+    };
+  }
+
   if (role === 'Administrator') {
     return { allowed: true };
   }
@@ -159,11 +177,6 @@ export function validateWorkspaceWritePermissions(
 
   // Non-administrators may never modify organisation metadata, user accounts, or system settings
   checkUnchanged(['organisation', 'users', 'settings', 'stationIntegrationSettings']);
-
-  // Append-only auditEvents for all non-administrators
-  if (!preservesExistingById(prev.auditEvents, next.auditEvents, true)) {
-    forbidden.push('auditEvents (mutation/deletion)');
-  }
 
   if (role === 'Data Analyst') {
     checkUnchanged([
@@ -294,6 +307,365 @@ export function validateAuditEventAppend(
       metadata: input.metadata ?? {},
     },
   };
+}
+
+export interface AuthoritativeAuditEvent {
+  id: string;
+  organisationId: string;
+  actorId: string | null;
+  actorRole: string | null;
+  action: string;
+  entityType: string;
+  entityId: string;
+  occurredAt: string;
+  surveyId?: string | null;
+  summary?: string | null;
+  previousValue?: string | null;
+  newValue?: string | null;
+  correctionOfEventId?: string | null;
+  correctionReason?: string | null;
+  isLegacyImported: boolean;
+  legacyActorName?: string | null;
+  legacyActorRole?: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface DerivedAuditEventInput {
+  id: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  surveyId?: string | null;
+  summary: string;
+  previousValue?: string | null;
+  newValue?: string | null;
+  correctionOfEventId?: string | null;
+  correctionReason?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AuditEventsPageResult {
+  organisationId: string;
+  events: AuthoritativeAuditEvent[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasUnmigratedLegacy: boolean;
+  unmigratedLegacyCount: number;
+}
+
+export interface LegacyAuditMigrationResult {
+  ok: boolean;
+  migratedCount: number;
+  skippedExistingCount: number;
+  totalEmbeddedCount: number;
+  message: string;
+}
+
+function makeServerAuditId(seedSuffix: number): string {
+  return `AUD-SRV-${Date.now().toString(36).toUpperCase()}-${Math.random()
+    .toString(36)
+    .slice(2, 7)
+    .toUpperCase()}-${seedSuffix}`;
+}
+
+function indexById(arr: unknown): Map<string, Record<string, unknown>> {
+  const map = new Map<string, Record<string, unknown>>();
+  if (!Array.isArray(arr)) return map;
+  for (const item of arr) {
+    if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string') {
+      map.set((item as { id: string }).id, item as Record<string, unknown>);
+    }
+  }
+  return map;
+}
+
+/**
+ * Derives authoritative server-verified audit events directly from the validated
+ * domain diff between existing and next workspace snapshots. Never trusts
+ * browser-supplied actor IDs, actor roles, or timestamps.
+ */
+export function deriveAuditEventsFromWorkspaceDiff(params: {
+  organisationId: string;
+  existingPayload: unknown;
+  nextPayload: unknown;
+  existingAuditEvents?: AuthoritativeAuditEvent[];
+}): DerivedAuditEventInput[] {
+  const { organisationId, existingPayload, nextPayload, existingAuditEvents = [] } = params;
+  const derived: DerivedAuditEventInput[] = [];
+  let seq = 1;
+  const nextObj = (nextPayload && typeof nextPayload === 'object'
+    ? nextPayload
+    : {}) as Record<string, unknown>;
+
+  const findLatestEventForEntity = (entityId: string): string | null => {
+    const match = existingAuditEvents.find((ev) => ev.entityId === entityId);
+    if (match) return match.id;
+    const anyOrg = existingAuditEvents[0];
+    return anyOrg ? anyOrg.id : `AUD-BASE-${organisationId}`;
+  };
+
+  if (!existingPayload || typeof existingPayload !== 'object') {
+    const surveys = Array.isArray(nextObj.surveys) ? nextObj.surveys.length : 0;
+    const pax = Array.isArray(nextObj.passengerMeasurements)
+      ? nextObj.passengerMeasurements.length
+      : 0;
+    const bags = Array.isArray(nextObj.baggageMeasurements)
+      ? nextObj.baggageMeasurements.length
+      : 0;
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Workspace Created',
+      entityType: 'workspace',
+      entityId: organisationId,
+      summary: `Initialised cloud workspace for ${organisationId} (${surveys} survey(s), ${pax} passenger, ${bags} baggage measurement(s)).`,
+      newValue: `surveys=${surveys};pax=${pax};bags=${bags}`,
+      metadata: { surveys, passengerMeasurements: pax, baggageMeasurements: bags },
+    });
+    return derived;
+  }
+
+  const prevObj = existingPayload as Record<string, unknown>;
+
+  // 1. Surveys created / updated / archived / deleted
+  const prevSurveys = indexById(prevObj.surveys);
+  const nextSurveys = indexById(nextObj.surveys);
+  for (const [id, srv] of nextSurveys.entries()) {
+    const oldSrv = prevSurveys.get(id);
+    if (!oldSrv) {
+      derived.push({
+        id: makeServerAuditId(seq++),
+        action: 'Survey Created',
+        entityType: 'survey',
+        entityId: id,
+        surveyId: id,
+        summary: `Created survey "${String(srv.name || id)}"`,
+        newValue: String(srv.status || 'Planning'),
+      });
+    } else if (stableJson(oldSrv) !== stableJson(srv)) {
+      const archived = oldSrv.status !== 'Archived' && srv.status === 'Archived';
+      derived.push({
+        id: makeServerAuditId(seq++),
+        action: archived ? 'Survey Archived' : 'Survey Updated',
+        entityType: 'survey',
+        entityId: id,
+        surveyId: id,
+        summary: archived
+          ? `Archived survey "${String(srv.name || id)}"`
+          : `Updated survey "${String(srv.name || id)}"`,
+        previousValue: String(oldSrv.status || ''),
+        newValue: String(srv.status || ''),
+      });
+    }
+  }
+  for (const [id, oldSrv] of prevSurveys.entries()) {
+    if (!nextSurveys.has(id)) {
+      derived.push({
+        id: makeServerAuditId(seq++),
+        action: 'Survey Deleted',
+        entityType: 'survey',
+        entityId: id,
+        surveyId: id,
+        summary: `Deleted survey "${String(oldSrv.name || id)}"`,
+        previousValue: String(oldSrv.name || id),
+      });
+    }
+  }
+
+  // 2. Passenger & baggage measurements (added / edited / excluded)
+  const prevPax = indexById(prevObj.passengerMeasurements);
+  const nextPax = indexById(nextObj.passengerMeasurements);
+  const addedPaxIds: string[] = [];
+  let addedPaxSurveyId: string | null = null;
+  for (const [id, m] of nextPax.entries()) {
+    const oldM = prevPax.get(id);
+    if (!oldM) {
+      addedPaxIds.push(id);
+      if (!addedPaxSurveyId && typeof m.surveyId === 'string') addedPaxSurveyId = m.surveyId;
+    } else if (stableJson(oldM) !== stableJson(m)) {
+      const corrList = Array.isArray(m.correctionHistory) ? m.correctionHistory : [];
+      const latestCorr = corrList[corrList.length - 1] as { reason?: string } | undefined;
+      const reason =
+        (typeof latestCorr?.reason === 'string' && latestCorr.reason.trim()) ||
+        (typeof m.exclusionReason === 'string' && m.exclusionReason.trim()) ||
+        'Measurement record updated by authorised user';
+      derived.push({
+        id: makeServerAuditId(seq++),
+        action: 'Measurement Corrected',
+        entityType: 'passenger_measurement',
+        entityId: id,
+        surveyId: typeof m.surveyId === 'string' ? m.surveyId : null,
+        summary: `Amended passenger measurement ${id}`,
+        previousValue: `${String(oldM.measuredMassKg ?? '')} kg (excluded=${Boolean(oldM.isExcluded)})`,
+        newValue: `${String(m.measuredMassKg ?? '')} kg (excluded=${Boolean(m.isExcluded)})`,
+        correctionOfEventId: findLatestEventForEntity(id),
+        correctionReason: reason,
+      });
+    }
+  }
+  if (addedPaxIds.length === 1) {
+    const rec = nextPax.get(addedPaxIds[0])!;
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Measurement Added',
+      entityType: 'passenger_measurement',
+      entityId: addedPaxIds[0],
+      surveyId: addedPaxSurveyId,
+      summary: `Recorded passenger measurement ${addedPaxIds[0]} (${String(rec.measuredMassKg ?? '')} kg)`,
+      newValue: `${String(rec.measuredMassKg ?? '')} kg`,
+    });
+  } else if (addedPaxIds.length > 1) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Data Imported',
+      entityType: 'passenger_measurement_batch',
+      entityId: addedPaxSurveyId || organisationId,
+      surveyId: addedPaxSurveyId,
+      summary: `Appended ${addedPaxIds.length} passenger measurement record(s)`,
+      newValue: `count=${addedPaxIds.length}`,
+    });
+  }
+
+  const prevBag = indexById(prevObj.baggageMeasurements);
+  const nextBag = indexById(nextObj.baggageMeasurements);
+  let addedBags = 0;
+  let bagSurveyId: string | null = null;
+  for (const [id, b] of nextBag.entries()) {
+    if (!prevBag.has(id)) {
+      addedBags += 1;
+      if (!bagSurveyId && typeof b.surveyId === 'string') bagSurveyId = b.surveyId;
+    } else if (stableJson(prevBag.get(id)) !== stableJson(b)) {
+      derived.push({
+        id: makeServerAuditId(seq++),
+        action: 'Baggage Measurement Corrected',
+        entityType: 'baggage_measurement',
+        entityId: id,
+        surveyId: typeof b.surveyId === 'string' ? b.surveyId : null,
+        summary: `Updated checked baggage measurement ${id}`,
+        previousValue: String(prevBag.get(id)?.measuredMassKg ?? ''),
+        newValue: String(b.measuredMassKg ?? ''),
+        correctionOfEventId: findLatestEventForEntity(id),
+        correctionReason: 'Checked baggage record amended',
+      });
+    }
+  }
+  if (addedBags > 0) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Baggage Measurement Added',
+      entityType: 'baggage_measurement',
+      entityId: bagSurveyId || organisationId,
+      surveyId: bagSurveyId,
+      summary: `Recorded ${addedBags} checked baggage measurement(s)`,
+      newValue: `count=${addedBags}`,
+    });
+  }
+
+  // 3. Sampling plans, reports, quality overrides, devices, settings, users, org
+  if (stableJson(prevObj.samplingPlans) !== stableJson(nextObj.samplingPlans)) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Sampling Plan Updated',
+      entityType: 'sampling_plan',
+      entityId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : organisationId,
+      surveyId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : null,
+      summary: 'Updated survey sampling plan parameters',
+    });
+  }
+  if (stableJson(prevObj.reports) !== stableJson(nextObj.reports)) {
+    const prevReps = indexById(prevObj.reports);
+    const nextReps = indexById(nextObj.reports);
+    const newRepIds = Array.from(nextReps.keys()).filter((k) => !prevReps.has(k));
+    const repId = newRepIds[0] || organisationId;
+    const rep = newRepIds[0] ? nextReps.get(newRepIds[0]) : undefined;
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Report Archived',
+      entityType: 'report',
+      entityId: repId,
+      surveyId: typeof rep?.surveyId === 'string' ? rep.surveyId : null,
+      summary: `Archived evidence package / report ${repId}`,
+    });
+  }
+  if (stableJson(prevObj.issueOverrides) !== stableJson(nextObj.issueOverrides)) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Quality Review Override',
+      entityType: 'quality_issue',
+      entityId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : organisationId,
+      surveyId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : null,
+      summary: 'Updated data-quality issue review decision',
+      correctionOfEventId: findLatestEventForEntity(
+        typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : organisationId
+      ),
+      correctionReason: 'Data quality review decision recorded',
+    });
+  }
+  if (
+    stableJson(prevObj.devices) !== stableJson(nextObj.devices) ||
+    stableJson(prevObj.calibrationRecords) !== stableJson(nextObj.calibrationRecords)
+  ) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Equipment Calibration Updated',
+      entityType: 'device_calibration',
+      entityId: organisationId,
+      summary: 'Updated weighing device inventory or calibration certificates',
+    });
+  }
+  if (
+    stableJson(prevObj.organisation) !== stableJson(nextObj.organisation) ||
+    stableJson(prevObj.users) !== stableJson(nextObj.users) ||
+    stableJson(prevObj.settings) !== stableJson(nextObj.settings) ||
+    stableJson(prevObj.stationIntegrationSettings) !== stableJson(nextObj.stationIntegrationSettings)
+  ) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Organisation Settings Updated',
+      entityType: 'settings',
+      entityId: organisationId,
+      summary: 'Updated organisation profile, user roles, or regulatory configuration',
+    });
+  }
+  if (
+    stableJson(prevObj.checklistBySurvey) !== stableJson(nextObj.checklistBySurvey) ||
+    stableJson(prevObj.representativenessReviews) !== stableJson(nextObj.representativenessReviews)
+  ) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Compliance Review Updated',
+      entityType: 'compliance',
+      entityId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : organisationId,
+      surveyId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : null,
+      summary: 'Updated compliance checklist or representativeness sign-off',
+    });
+  }
+  if (
+    stableJson(prevObj.smartStations) !== stableJson(nextObj.smartStations) ||
+    stableJson(prevObj.stationSamplingEvents) !== stableJson(nextObj.stationSamplingEvents) ||
+    stableJson(prevObj.stationIngestionLogs) !== stableJson(nextObj.stationIngestionLogs)
+  ) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Smart Station Updated',
+      entityType: 'smart_station',
+      entityId: organisationId,
+      summary: 'Updated Smart Station configuration or telemetry ledger',
+    });
+  }
+
+  if (derived.length === 0) {
+    derived.push({
+      id: makeServerAuditId(seq++),
+      action: 'Workspace Saved',
+      entityType: 'workspace',
+      entityId: organisationId,
+      surveyId: typeof nextObj.activeSurveyId === 'string' ? nextObj.activeSurveyId : null,
+      summary: 'Synchronised workspace snapshot state',
+    });
+  }
+
+  return derived;
 }
 
 export interface TelemetryDeadLetterEntry {
@@ -927,6 +1299,25 @@ export interface WorkspaceRepositoryBackend {
     updatedBy: string;
     userToken?: string;
   }): Promise<OptimisticSaveResult>;
+  saveWorkspaceWithAudit?(params: {
+    organisationId: string;
+    expectedRevision: number;
+    payload: unknown;
+    schemaVersion: number;
+    updatedBy: string;
+    actorRole: ServerUserRole;
+    auditEvents: DerivedAuditEventInput[];
+    userToken?: string;
+  }): Promise<OptimisticSaveResult & { recordedAuditCount?: number }>;
+  listAuditEvents?(
+    organisationId: string,
+    options?: { page?: number; pageSize?: number; surveyId?: string | null; userToken?: string }
+  ): Promise<AuditEventsPageResult>;
+  migrateLegacyAuditEvents?(
+    organisationId: string,
+    migratedBy: string,
+    userToken?: string
+  ): Promise<LegacyAuditMigrationResult>;
   migrateWorkspace(params: {
     organisationId: string;
     sourceSchemaVersion: number;
@@ -1080,6 +1471,172 @@ export class SupabasePostgrestWorkspaceBackend implements WorkspaceRepositoryBac
       applied: Boolean(row?.applied),
       currentRevision: Number(row?.current_revision ?? 0),
       conflictMessage: row?.conflict_message ?? null,
+    };
+  }
+
+  async saveWorkspaceWithAudit(params: {
+    organisationId: string;
+    expectedRevision: number;
+    payload: unknown;
+    schemaVersion: number;
+    updatedBy: string;
+    actorRole: ServerUserRole;
+    auditEvents: DerivedAuditEventInput[];
+    userToken?: string;
+  }): Promise<OptimisticSaveResult & { recordedAuditCount?: number }> {
+    const checksum = computePayloadChecksumSha256(params.payload);
+    const url = `${this.config.url}/rest/v1/rpc/save_workspace_with_audit`;
+    const res = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: this.headers(params.userToken),
+      body: JSON.stringify({
+        p_organisation_id: params.organisationId,
+        p_expected_revision: params.expectedRevision,
+        p_payload: params.payload,
+        p_schema_version: params.schemaVersion,
+        p_checksum_sha256: checksum,
+        p_updated_by: params.updatedBy,
+        p_audit_events: params.auditEvents,
+      }),
+    });
+    if (!res.ok) {
+      throw new Error(`Transactional workspace+audit save RPC failed (HTTP ${res.status}).`);
+    }
+    const rows = (await res.json()) as {
+      applied: boolean;
+      current_revision: number;
+      conflict_message: string | null;
+      recorded_audit_count?: number;
+    }[];
+    const row = rows[0];
+    return {
+      applied: Boolean(row?.applied),
+      currentRevision: Number(row?.current_revision ?? 0),
+      conflictMessage: row?.conflict_message ?? null,
+      recordedAuditCount: Number(row?.recorded_audit_count ?? 0),
+    };
+  }
+
+  async listAuditEvents(
+    organisationId: string,
+    options: { page?: number; pageSize?: number; surveyId?: string | null; userToken?: string } = {}
+  ): Promise<AuditEventsPageResult> {
+    const page = Math.max(1, Math.floor(options.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize ?? 25)));
+    const offset = (page - 1) * pageSize;
+    const surveyFilter = options.surveyId
+      ? `&or=(survey_id.eq.${encodeURIComponent(options.surveyId)},entity_id.eq.${encodeURIComponent(options.surveyId)})`
+      : '';
+    const url = `${this.config.url}/rest/v1/audit_events?organisation_id=eq.${encodeURIComponent(organisationId)}${surveyFilter}&order=occurred_at.desc&limit=${pageSize}&offset=${offset}&select=id,organisation_id,actor_id,actor_role,action,entity_type,entity_id,occurred_at,survey_id,summary,previous_value,new_value,correction_of_event_id,correction_reason,is_legacy_imported,legacy_actor_name,legacy_actor_role,metadata`;
+    const res = await this.fetchImpl(url, {
+      headers: {
+        ...this.headers(options.userToken),
+        Prefer: 'count=exact',
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`Authoritative audit query failed (HTTP ${res.status}).`);
+    }
+    const contentRange = res.headers.get('content-range') || '';
+    const totalMatch = /\/(\d+)$/.exec(contentRange);
+    const rows = (await res.json()) as Array<{
+      id: string;
+      organisation_id: string;
+      actor_id: string | null;
+      actor_role: string | null;
+      action: string;
+      entity_type: string;
+      entity_id: string;
+      occurred_at: string;
+      survey_id?: string | null;
+      summary?: string | null;
+      previous_value?: string | null;
+      new_value?: string | null;
+      correction_of_event_id?: string | null;
+      correction_reason?: string | null;
+      is_legacy_imported?: boolean;
+      legacy_actor_name?: string | null;
+      legacy_actor_role?: string | null;
+      metadata?: Record<string, unknown>;
+    }>;
+
+    // Detect if embedded legacy events exist in snapshot that have not been migrated to audit_events
+    let unmigratedLegacyCount = 0;
+    try {
+      const snap = await this.getSnapshot(organisationId, options.userToken);
+      const embedded = Array.isArray((snap?.payload as { auditEvents?: unknown[] } | undefined)?.auditEvents)
+        ? ((snap!.payload as { auditEvents: Array<{ id?: string }> }).auditEvents)
+        : [];
+      if (embedded.length > 0) {
+        const idsRes = await this.fetchImpl(
+          `${this.config.url}/rest/v1/audit_events?organisation_id=eq.${encodeURIComponent(organisationId)}&select=id`,
+          { headers: this.headers(options.userToken) }
+        );
+        if (idsRes.ok) {
+          const existingIds = new Set(((await idsRes.json()) as Array<{ id: string }>).map((r) => r.id));
+          unmigratedLegacyCount = embedded.filter((e) => e?.id && !existingIds.has(e.id)).length;
+        }
+      }
+    } catch {
+      // Ignore secondary legacy probe errors
+    }
+
+    return {
+      organisationId,
+      events: rows.map((r) => ({
+        id: r.id,
+        organisationId: r.organisation_id,
+        actorId: r.actor_id,
+        actorRole: r.actor_role,
+        action: r.action,
+        entityType: r.entity_type,
+        entityId: r.entity_id,
+        occurredAt: r.occurred_at,
+        surveyId: r.survey_id ?? null,
+        summary: r.summary ?? null,
+        previousValue: r.previous_value ?? null,
+        newValue: r.new_value ?? null,
+        correctionOfEventId: r.correction_of_event_id ?? null,
+        correctionReason: r.correction_reason ?? null,
+        isLegacyImported: Boolean(r.is_legacy_imported),
+        legacyActorName: r.legacy_actor_name ?? null,
+        legacyActorRole: r.legacy_actor_role ?? null,
+        metadata: r.metadata ?? {},
+      })),
+      total: totalMatch ? Number(totalMatch[1]) : rows.length,
+      page,
+      pageSize,
+      hasUnmigratedLegacy: unmigratedLegacyCount > 0,
+      unmigratedLegacyCount,
+    };
+  }
+
+  async migrateLegacyAuditEvents(
+    organisationId: string,
+    _migratedBy: string,
+    userToken?: string
+  ): Promise<LegacyAuditMigrationResult> {
+    const url = `${this.config.url}/rest/v1/rpc/migrate_embedded_audit_events`;
+    const res = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: this.headers(userToken),
+      body: JSON.stringify({ p_organisation_id: organisationId }),
+    });
+    if (!res.ok) {
+      throw new Error(`Legacy audit migration RPC failed (HTTP ${res.status}).`);
+    }
+    const rows = (await res.json()) as Array<{
+      migrated_count: number;
+      skipped_existing_count: number;
+      total_embedded_count: number;
+    }>;
+    const row = rows[0] || { migrated_count: 0, skipped_existing_count: 0, total_embedded_count: 0 };
+    return {
+      ok: true,
+      migratedCount: Number(row.migrated_count),
+      skippedExistingCount: Number(row.skipped_existing_count),
+      totalEmbeddedCount: Number(row.total_embedded_count),
+      message: `Migrated ${row.migrated_count} legacy audit event(s); ${row.skipped_existing_count} already present.`,
     };
   }
 
@@ -1237,10 +1794,17 @@ export class SupabasePostgrestWorkspaceBackend implements WorkspaceRepositoryBac
 export class InMemoryTestWorkspaceBackend implements WorkspaceRepositoryBackend {
   private readonly memberships = new Map<string, OrganisationMembership>();
   private readonly snapshots = new Map<string, WorkspaceSnapshotRecord>();
+  private readonly auditLedger = new Map<string, AuthoritativeAuditEvent[]>();
   private readonly completedMigrationChecksums = new Set<string>();
+  private failNextAuditWrite = false;
 
   seedMembership(membership: OrganisationMembership) {
     this.memberships.set(`${membership.userId}::${membership.organisationId}`, membership);
+  }
+
+  /** Test-only hook simulating DB audit persistence failure for transactional rollback tests. */
+  setAuditFailureSimulation(shouldFail: boolean) {
+    this.failNextAuditWrite = shouldFail;
   }
 
   async getMembership(userId: string, organisationId: string): Promise<OrganisationMembership | null> {
@@ -1269,6 +1833,29 @@ export class InMemoryTestWorkspaceBackend implements WorkspaceRepositoryBackend 
     schemaVersion: number;
     updatedBy: string;
   }): Promise<OptimisticSaveResult> {
+    const membership = await this.getMembership(params.updatedBy, params.organisationId);
+    const derived = deriveAuditEventsFromWorkspaceDiff({
+      organisationId: params.organisationId,
+      existingPayload: this.snapshots.get(params.organisationId)?.payload ?? null,
+      nextPayload: params.payload,
+      existingAuditEvents: this.auditLedger.get(params.organisationId) || [],
+    });
+    return this.saveWorkspaceWithAudit({
+      ...params,
+      actorRole: membership?.role || 'Administrator',
+      auditEvents: derived,
+    });
+  }
+
+  async saveWorkspaceWithAudit(params: {
+    organisationId: string;
+    expectedRevision: number;
+    payload: unknown;
+    schemaVersion: number;
+    updatedBy: string;
+    actorRole: ServerUserRole;
+    auditEvents: DerivedAuditEventInput[];
+  }): Promise<OptimisticSaveResult & { recordedAuditCount?: number }> {
     const existing = this.snapshots.get(params.organisationId);
     const currentRev = existing?.revision ?? 0;
     if (params.expectedRevision !== currentRev) {
@@ -1278,7 +1865,65 @@ export class InMemoryTestWorkspaceBackend implements WorkspaceRepositoryBackend 
         conflictMessage: `Workspace revision conflict: submitted ${params.expectedRevision}, current ${currentRev}.`,
       };
     }
+
+    if (!Array.isArray(params.auditEvents) || params.auditEvents.length === 0) {
+      throw new Error('Transactional audit requirement: at least one audit event is required.');
+    }
+
+    // Validate all derived/requested audit events BEFORE committing snapshot state (atomic rollback guarantee)
+    const stagedEvents: AuthoritativeAuditEvent[] = [];
+    for (const ev of params.auditEvents) {
+      const checked = validateAuditEventAppend(
+        params.updatedBy,
+        params.actorRole,
+        params.organisationId,
+        {
+          organisationId: params.organisationId,
+          actorId: params.updatedBy,
+          actorRole: params.actorRole,
+          action: ev.action,
+          entityType: ev.entityType,
+          entityId: ev.entityId,
+          correctionOfEventId: ev.correctionOfEventId,
+          correctionReason: ev.correctionReason,
+          metadata: ev.metadata,
+        }
+      );
+      if (!checked.ok) {
+        throw new Error(checked.error);
+      }
+      stagedEvents.push({
+        id: ev.id || makeServerAuditId(stagedEvents.length + 1),
+        organisationId: params.organisationId,
+        actorId: checked.event.actorId,
+        actorRole: checked.event.actorRole,
+        action: checked.event.action,
+        entityType: checked.event.entityType,
+        entityId: checked.event.entityId,
+        occurredAt: checked.event.occurredAt,
+        surveyId: ev.surveyId ?? null,
+        summary: ev.summary,
+        previousValue: ev.previousValue ?? null,
+        newValue: ev.newValue ?? null,
+        correctionOfEventId: checked.event.correctionOfEventId,
+        correctionReason: checked.event.correctionReason,
+        isLegacyImported: false,
+        legacyActorName: null,
+        legacyActorRole: null,
+        metadata: checked.event.metadata,
+      });
+    }
+
+    // Simulate atomic database failure on audit_events write: snapshot MUST NOT be updated!
+    if (this.failNextAuditWrite) {
+      this.failNextAuditWrite = false;
+      throw new Error('Simulated PostgreSQL audit_events write failure — transaction rolled back.');
+    }
+
     const nextRev = currentRev + 1;
+    const prevLedger = this.auditLedger.get(params.organisationId) || [];
+    this.auditLedger.set(params.organisationId, [...stagedEvents, ...prevLedger]);
+
     this.snapshots.set(params.organisationId, {
       organisationId: params.organisationId,
       payload: params.payload,
@@ -1288,7 +1933,187 @@ export class InMemoryTestWorkspaceBackend implements WorkspaceRepositoryBackend 
       updatedAt: new Date().toISOString(),
       updatedBy: params.updatedBy,
     });
-    return { applied: true, currentRevision: nextRev, conflictMessage: null };
+    return {
+      applied: true,
+      currentRevision: nextRev,
+      conflictMessage: null,
+      recordedAuditCount: stagedEvents.length,
+    };
+  }
+
+  async listAuditEvents(
+    organisationId: string,
+    options: { page?: number; pageSize?: number; surveyId?: string | null } = {}
+  ): Promise<AuditEventsPageResult> {
+    const page = Math.max(1, Math.floor(options.page ?? 1));
+    const pageSize = Math.min(100, Math.max(1, Math.floor(options.pageSize ?? 25)));
+    const allOrg = (this.auditLedger.get(organisationId) || [])
+      .slice()
+      .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt));
+
+    const filtered = options.surveyId
+      ? allOrg.filter(
+          (ev) => ev.surveyId === options.surveyId || ev.entityId === options.surveyId
+        )
+      : allOrg;
+
+    const offset = (page - 1) * pageSize;
+    const events = filtered.slice(offset, offset + pageSize);
+
+    const existingIds = new Set(allOrg.map((e) => e.id));
+    const snap = this.snapshots.get(organisationId);
+    const embedded = Array.isArray((snap?.payload as { auditEvents?: unknown[] } | undefined)?.auditEvents)
+      ? ((snap!.payload as { auditEvents: Array<{ id?: string }> }).auditEvents)
+      : [];
+    const unmigratedLegacyCount = embedded.filter((e) => e?.id && !existingIds.has(e.id)).length;
+
+    return {
+      organisationId,
+      events,
+      total: filtered.length,
+      page,
+      pageSize,
+      hasUnmigratedLegacy: unmigratedLegacyCount > 0,
+      unmigratedLegacyCount,
+    };
+  }
+
+  async migrateLegacyAuditEvents(organisationId: string): Promise<LegacyAuditMigrationResult> {
+    const snap = this.snapshots.get(organisationId);
+    const rawEmbedded = Array.isArray((snap?.payload as { auditEvents?: unknown[] } | undefined)?.auditEvents)
+      ? ((snap!.payload as { auditEvents: Array<Record<string, unknown>> }).auditEvents)
+      : [];
+    const ledger = this.auditLedger.get(organisationId) || [];
+    const existingIds = new Set(ledger.map((e) => e.id));
+    let migratedCount = 0;
+    let skippedExistingCount = 0;
+    const added: AuthoritativeAuditEvent[] = [];
+
+    for (const ev of rawEmbedded) {
+      const id =
+        typeof ev.id === 'string' && ev.id.trim()
+          ? ev.id.trim()
+          : `AUD-LEG-${createHash('md5').update(JSON.stringify(ev)).digest('hex')}`;
+      if (existingIds.has(id)) {
+        skippedExistingCount += 1;
+        continue;
+      }
+      existingIds.add(id);
+      migratedCount += 1;
+      const rawTs = typeof ev.timestamp === 'string' ? ev.timestamp : undefined;
+      const occurredAt =
+        rawTs && !Number.isNaN(Date.parse(rawTs)) ? rawTs : new Date().toISOString();
+      added.push({
+        id,
+        organisationId,
+        actorId: null, // Never invent verified UUID authority for legacy snapshots
+        actorRole: null,
+        action:
+          (typeof ev.actionType === 'string' && ev.actionType.trim()) ||
+          (typeof ev.action === 'string' && ev.action.trim()) ||
+          'Legacy Event',
+        entityType:
+          typeof ev.entityType === 'string' && ev.entityType.trim()
+            ? ev.entityType.trim()
+            : 'legacy_snapshot_record',
+        entityId:
+          typeof ev.entityId === 'string' && ev.entityId.trim()
+            ? ev.entityId.trim()
+            : 'workspace',
+        occurredAt,
+        surveyId: typeof ev.surveyId === 'string' ? ev.surveyId : null,
+        summary:
+          typeof ev.summary === 'string' && ev.summary.trim()
+            ? ev.summary.trim()
+            : 'Migrated legacy embedded audit event',
+        previousValue: typeof ev.previousValue === 'string' ? ev.previousValue : null,
+        newValue: typeof ev.newValue === 'string' ? ev.newValue : null,
+        correctionOfEventId: null,
+        correctionReason: null,
+        isLegacyImported: true,
+        legacyActorName:
+          (typeof ev.userName === 'string' && ev.userName.trim()) ||
+          (typeof ev.actorId === 'string' && ev.actorId.trim()) ||
+          'Unverified Legacy Actor',
+        legacyActorRole:
+          (typeof ev.userRole === 'string' && ev.userRole.trim()) ||
+          (typeof ev.actorRole === 'string' && ev.actorRole.trim()) ||
+          'Unknown Role',
+        metadata: {
+          legacyUserId: ev.userId ?? null,
+          legacyActorId: ev.actorId ?? null,
+          migratedFromSnapshot: true,
+        },
+      });
+    }
+
+    if (added.length > 0) {
+      this.auditLedger.set(organisationId, [...ledger, ...added]);
+    }
+
+    return {
+      ok: true,
+      migratedCount,
+      skippedExistingCount,
+      totalEmbeddedCount: rawEmbedded.length,
+      message: `Migrated ${migratedCount} legacy audit event(s); ${skippedExistingCount} already present.`,
+    };
+  }
+
+  /** Appends an explicit validated audit event directly in tests (respecting strict spoofing/correction checks). */
+  async appendValidatedAuditEvent(params: {
+    verifiedUserId: string;
+    verifiedRole: ServerUserRole;
+    verifiedOrganisationId: string;
+    input: AuditEventInput;
+  }): Promise<{ ok: true; event: AuthoritativeAuditEvent } | { ok: false; status: number; error: string }> {
+    const membership = await this.getMembership(
+      params.verifiedUserId,
+      params.input.organisationId
+    );
+    if (!membership || params.input.organisationId !== params.verifiedOrganisationId) {
+      return { ok: false, status: 403, error: 'Cross-organisation audit event rejected.' };
+    }
+    const checked = validateAuditEventAppend(
+      params.verifiedUserId,
+      params.verifiedRole,
+      params.verifiedOrganisationId,
+      params.input
+    );
+    if (!checked.ok) return checked;
+    const record: AuthoritativeAuditEvent = {
+      id: makeServerAuditId(1),
+      organisationId: checked.event.organisationId,
+      actorId: checked.event.actorId,
+      actorRole: checked.event.actorRole,
+      action: checked.event.action,
+      entityType: checked.event.entityType,
+      entityId: checked.event.entityId,
+      occurredAt: checked.event.occurredAt,
+      correctionOfEventId: checked.event.correctionOfEventId,
+      correctionReason: checked.event.correctionReason,
+      isLegacyImported: false,
+      metadata: checked.event.metadata,
+    };
+    const prev = this.auditLedger.get(params.verifiedOrganisationId) || [];
+    this.auditLedger.set(params.verifiedOrganisationId, [record, ...prev]);
+    return { ok: true, event: record };
+  }
+
+  /** Strictly blocks UPDATE/DELETE across all roles including Administrators. */
+  async mutateOrDeleteAuditEvent(
+    organisationId: string,
+    actorId: string,
+    _eventId: string,
+    operation: 'UPDATE' | 'DELETE'
+  ): Promise<{ ok: false; status: number; error: string }> {
+    const membership = await this.getMembership(actorId, organisationId);
+    const roleLabel = membership?.role || 'Unknown';
+    return {
+      ok: false,
+      status: 403,
+      error: `Audit ledger is strictly append-only: ${operation} prohibited for role '${roleLabel}'.`,
+    };
   }
 
   async migrateWorkspace(params: {
@@ -1321,12 +2146,21 @@ export class InMemoryTestWorkspaceBackend implements WorkspaceRepositoryBackend 
         message: `Organisation workspace already exists at revision ${currentRev}.`,
       };
     }
-    const saved = await this.saveSnapshotOptimistic({
+    const membership = await this.getMembership(params.migratedBy, params.organisationId);
+    const derived = deriveAuditEventsFromWorkspaceDiff({
+      organisationId: params.organisationId,
+      existingPayload: this.snapshots.get(params.organisationId)?.payload ?? null,
+      nextPayload: params.payload,
+      existingAuditEvents: this.auditLedger.get(params.organisationId) || [],
+    });
+    const saved = await this.saveWorkspaceWithAudit({
       organisationId: params.organisationId,
       expectedRevision: currentRev,
       payload: params.payload,
       schemaVersion: params.destinationSchemaVersion,
       updatedBy: params.migratedBy,
+      actorRole: membership?.role || 'Administrator',
+      auditEvents: derived,
     });
     if (!saved.applied) {
       return {

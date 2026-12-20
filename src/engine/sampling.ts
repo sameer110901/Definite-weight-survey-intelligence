@@ -221,24 +221,31 @@ export function calculateRegulatoryMinimum(
  */
 export function evaluateAircraftSeatApplicability(
   seatingCapacity: number,
-  aircraftCategory: AircraftCategory = 'aeroplane'
+  aircraftCategory: AircraftCategory = 'unknown'
 ): AircraftApplicabilityResult {
   const seats = Number.isFinite(seatingCapacity) && seatingCapacity >= 1 ? Math.round(seatingCapacity) : 1;
 
   if (aircraftCategory !== 'aeroplane') {
+    const label =
+      aircraftCategory === 'unknown'
+        ? 'Unverified aircraft category (unknown) — aeroplane rules not applied'
+        : `Non-aeroplane (${aircraftCategory}) — aeroplane seat rules not applied`;
     return {
       aircraftCategory,
       seatingCapacity: seats,
       applicableRuleSet: 'requires_source_validation',
+      applicable: false,
+      verificationStatus: 'UNVERIFIED / REQUIRES SOURCE VALIDATION',
       separateMaleFemaleRevisedAllowed: false,
       allAdultRevisedAllowed: false,
       smallAeroplaneIncrementKg: 0,
-      smallAeroplaneBandLabel: `Non-aeroplane (${aircraftCategory}) — aeroplane seat rules not applied`,
+      smallAeroplaneBandLabel: label,
       passengerSampleFloor: null,
       passengerSampleFloorRule:
-        'Aeroplane 40-seat / 50× seating-capacity rules are NOT applied automatically to helicopters or other aircraft categories; verify against applicable regulatory source.',
+        'Aeroplane 40-seat / 50× seating-capacity rules are NOT applied automatically to helicopters, other categories, or unverified surveys; verify against applicable regulatory source.',
       notes: [
-        `Aircraft category '${aircraftCategory}' requires source validation before applying CAT.POL.MAB.100(e) aeroplane standard-mass provisions.`,
+        `Aircraft category '${aircraftCategory}' is UNVERIFIED / requires regulatory source validation before applying CAT.POL.MAB.100(e) aeroplane standard-mass provisions.`,
+        'General descriptive statistics continue normally, while aircraft-specific standard-mass proposals remain blocked.',
       ],
     };
   }
@@ -287,6 +294,8 @@ export function evaluateAircraftSeatApplicability(
     aircraftCategory,
     seatingCapacity: seats,
     applicableRuleSet: 'easa_aeroplane',
+    applicable: true,
+    verificationStatus: 'VERIFIED',
     separateMaleFemaleRevisedAllowed: true,
     allAdultRevisedAllowed,
     smallAeroplaneIncrementKg,
@@ -298,12 +307,22 @@ export function evaluateAircraftSeatApplicability(
 }
 
 export function roundStandardPassengerMassKg(unroundedKg: number): number {
+  if (!Number.isFinite(unroundedKg) || unroundedKg < 0) {
+    throw new RangeError(
+      `Standard passenger mass must be a finite non-negative number; received ${String(unroundedKg)}.`
+    );
+  }
   return Math.round(unroundedKg);
 }
 
 export function roundCheckedBaggageMassKg(unroundedKg: number): number {
-  // Standard baggage masses rounded to nearest whole kg while retaining unrounded precision in evidence
-  return Math.round(unroundedKg);
+  // EASA AMC2 CAT.POL.MAB.100(e): Checked-baggage standard mass is rounded to the nearest 0.5 kg.
+  if (!Number.isFinite(unroundedKg) || unroundedKg < 0) {
+    throw new RangeError(
+      `Checked-baggage mass must be a finite non-negative number; received ${String(unroundedKg)}.`
+    );
+  }
+  return Math.round(unroundedKg * 2) / 2;
 }
 
 export function calculateStatisticalSampleSize(

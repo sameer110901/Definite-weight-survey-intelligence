@@ -18,6 +18,7 @@ import {
 } from './src/server/stationGateway.ts';
 import {
   buildStorageStatusReport,
+  deriveAuditEventsFromWorkspaceDiff,
   readSupabaseServerConfig,
   refreshSupabaseAccessToken,
   revokeSupabaseSession,
@@ -25,9 +26,12 @@ import {
   signInWithSupabasePassword,
   SupabasePostgrestWorkspaceBackend,
   TelemetryPersistenceQueue,
+  validateAuditEventAppend,
   validateStartupEnvironment,
   validateWorkspaceWritePermissions,
   verifySupabaseAccessToken,
+  type AuthoritativeAuditEvent,
+  type DerivedAuditEventInput,
   type SupabaseServerConfig,
   type TelemetryPersistenceRecord,
   type TelemetryPersistenceStatus,
@@ -213,15 +217,33 @@ export function createServerApp(
     next();
   });
 
-  // Route-scoped JSON body parsers: /api/workspace* allows 2mb; all other routes cap at 256kb
-  const workspaceJsonParser = express.json({ limit: '2mb' });
+  // Route-scoped JSON body parsers: /api/workspace* supports 12mb interim snapshots (~10k records); all other routes cap at 256kb
+  const workspaceJsonParser = express.json({ limit: '12mb' });
   const defaultJsonParser = express.json({ limit: '256kb' });
   app.use((req: Request, res: Response, next: NextFunction) => {
-    if (req.path === '/api/workspace' || req.path.startsWith('/api/workspace/')) {
-      workspaceJsonParser(req, res, next);
-      return;
-    }
-    defaultJsonParser(req, res, next);
+    const parser =
+      req.path === '/api/workspace' || req.path.startsWith('/api/workspace/')
+        ? workspaceJsonParser
+        : defaultJsonParser;
+    parser(req, res, (err: unknown) => {
+      if (err && typeof err === 'object') {
+        const bodyErr = err as { type?: string; status?: number; message?: string };
+        if (bodyErr.type === 'entity.too.large' || bodyErr.status === 413) {
+          const isWorkspace = req.path === '/api/workspace' || req.path.startsWith('/api/workspace/');
+          res.status(413).json({
+            error: isWorkspace
+              ? 'Workspace snapshot exceeds the 12 MB interim JSON ceiling. Migrate oversized (>10k-row) datasets to the normalised PostgreSQL tables.'
+              : 'Request payload exceeds the 256 KB endpoint size limit.',
+          });
+          return;
+        }
+        if (bodyErr.type === 'entity.parse.failed' || bodyErr.status === 400) {
+          res.status(400).json({ error: 'Malformed JSON request body.' });
+          return;
+        }
+      }
+      next(err);
+    });
   });
 
   const getClientIp = (req: Request): string => req.ip || req.socket.remoteAddress || 'unknown';
@@ -941,14 +963,109 @@ export function createServerApp(
           return;
         }
 
-        const result = await ctx.backend.saveSnapshotOptimistic({
-          organisationId: ctx.organisationId,
-          expectedRevision,
-          payload,
-          schemaVersion,
-          updatedBy: ctx.user.id,
-          userToken: ctx.token,
-        });
+        // Validate optional explicit auditContext (rejecting spoofing or unlinked corrections)
+        const rawAuditContext = req.body?.auditContext as
+          | {
+              organisationId?: string;
+              actorId?: string | null;
+              actorRole?: string | null;
+              action?: string;
+              entityType?: string;
+              entityId?: string;
+              correctionOfEventId?: string | null;
+              correctionReason?: string | null;
+              summary?: string;
+              previousValue?: string | null;
+              newValue?: string | null;
+              surveyId?: string | null;
+              metadata?: Record<string, unknown>;
+            }
+          | undefined;
+
+        let derivedAuditEvents: DerivedAuditEventInput[] = [];
+        if (rawAuditContext && typeof rawAuditContext === 'object') {
+          const checkedCtx = validateAuditEventAppend(
+            ctx.user.id,
+            ctx.membership.role,
+            ctx.organisationId,
+            {
+              organisationId: rawAuditContext.organisationId || ctx.organisationId,
+              actorId: rawAuditContext.actorId ?? ctx.user.id,
+              actorRole: rawAuditContext.actorRole ?? ctx.membership.role,
+              action: rawAuditContext.action || '',
+              entityType: rawAuditContext.entityType || '',
+              entityId: rawAuditContext.entityId || '',
+              correctionOfEventId: rawAuditContext.correctionOfEventId,
+              correctionReason: rawAuditContext.correctionReason,
+              metadata: rawAuditContext.metadata,
+            }
+          );
+          if (!checkedCtx.ok) {
+            res.status(checkedCtx.status).json({ error: checkedCtx.error });
+            return;
+          }
+          derivedAuditEvents = [
+            {
+              id: `AUD-SRV-${Date.now().toString(36).toUpperCase()}-${Math.random()
+                .toString(36)
+                .slice(2, 7)
+                .toUpperCase()}`,
+              action: checkedCtx.event.action,
+              entityType: checkedCtx.event.entityType,
+              entityId: checkedCtx.event.entityId,
+              surveyId:
+                typeof rawAuditContext.surveyId === 'string' ? rawAuditContext.surveyId : null,
+              summary:
+                (typeof rawAuditContext.summary === 'string' && rawAuditContext.summary.trim()) ||
+                `${checkedCtx.event.action} on ${checkedCtx.event.entityId}`,
+              previousValue:
+                typeof rawAuditContext.previousValue === 'string'
+                  ? rawAuditContext.previousValue
+                  : null,
+              newValue:
+                typeof rawAuditContext.newValue === 'string' ? rawAuditContext.newValue : null,
+              correctionOfEventId: checkedCtx.event.correctionOfEventId,
+              correctionReason: checkedCtx.event.correctionReason,
+              metadata: checkedCtx.event.metadata,
+            },
+          ];
+        } else {
+          let existingAuditEvents: AuthoritativeAuditEvent[] = [];
+          if (ctx.backend.listAuditEvents) {
+            const page = await ctx.backend.listAuditEvents(ctx.organisationId, {
+              page: 1,
+              pageSize: 50,
+              userToken: ctx.token,
+            });
+            existingAuditEvents = page.events;
+          }
+          derivedAuditEvents = deriveAuditEventsFromWorkspaceDiff({
+            organisationId: ctx.organisationId,
+            existingPayload: existing?.payload ?? null,
+            nextPayload: payload,
+            existingAuditEvents,
+          });
+        }
+
+        const result = ctx.backend.saveWorkspaceWithAudit
+          ? await ctx.backend.saveWorkspaceWithAudit({
+              organisationId: ctx.organisationId,
+              expectedRevision,
+              payload,
+              schemaVersion,
+              updatedBy: ctx.user.id,
+              actorRole: ctx.membership.role,
+              auditEvents: derivedAuditEvents,
+              userToken: ctx.token,
+            })
+          : await ctx.backend.saveSnapshotOptimistic({
+              organisationId: ctx.organisationId,
+              expectedRevision,
+              payload,
+              schemaVersion,
+              updatedBy: ctx.user.id,
+              userToken: ctx.token,
+            });
         if (!result.applied) {
           res.status(409).json({
             error: result.conflictMessage || 'Workspace revision conflict.',
@@ -957,12 +1074,138 @@ export function createServerApp(
           });
           return;
         }
-        res.json({ ok: true, revision: result.currentRevision, organisationId: ctx.organisationId });
+        res.json({
+          ok: true,
+          revision: result.currentRevision,
+          organisationId: ctx.organisationId,
+          recordedAuditCount:
+            'recordedAuditCount' in result ? result.recordedAuditCount ?? derivedAuditEvents.length : 0,
+        });
       } catch {
         res.status(502).json({ error: 'Failed to save workspace snapshot to database.' });
       }
     }
   );
+
+  // =========================================================================
+  // Authoritative Organisation-Scoped Audit Ledger Endpoints
+  // =========================================================================
+  app.get('/api/audit-events', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const ctx = await requireWorkspaceMember(req, res, 'canReadWorkspace');
+    if (!ctx) return;
+    if (!ctx.backend.listAuditEvents) {
+      res.status(501).json({ error: 'Authoritative audit ledger is not supported by active backend.' });
+      return;
+    }
+    const page = Number(req.query.page ?? 1);
+    const pageSize = Number(req.query.pageSize ?? 25);
+    const surveyId =
+      typeof req.query.surveyId === 'string' && req.query.surveyId.trim()
+        ? req.query.surveyId.trim()
+        : null;
+    try {
+      const result = await ctx.backend.listAuditEvents(ctx.organisationId, {
+        page: Number.isFinite(page) ? page : 1,
+        pageSize: Number.isFinite(pageSize) ? pageSize : 25,
+        surveyId,
+        userToken: ctx.token,
+      });
+      res.json(result);
+    } catch {
+      res.status(502).json({ error: 'Failed to query authoritative audit ledger.' });
+    }
+  });
+
+  app.post(
+    '/api/audit-events/migrate-legacy',
+    requireSameOrigin,
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const ctx = await requireWorkspaceMember(req, res, 'canMigrateWorkspace');
+      if (!ctx) return;
+      if (!ctx.backend.migrateLegacyAuditEvents) {
+        res.status(501).json({ error: 'Legacy audit migration is not supported by active backend.' });
+        return;
+      }
+      try {
+        const result = await ctx.backend.migrateLegacyAuditEvents(
+          ctx.organisationId,
+          ctx.user.id,
+          ctx.token
+        );
+        res.json(result);
+      } catch {
+        res.status(502).json({ error: 'Failed to migrate embedded legacy audit history.' });
+      }
+    }
+  );
+
+  // Direct client insertion, update, or deletion of authoritative audit records is strictly blocked across ALL roles.
+  app.post('/api/audit-events', requireSameOrigin, async (req: Request, res: Response) => {
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({ error: 'Central database (Supabase) is not configured.' });
+      return;
+    }
+    const authResult = await verifyToken(resolveAuthHeader(req), config);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    res.status(403).json({
+      error:
+        'Direct client audit event insertion is prohibited. Audit events are derived and committed transactionally by validated server operations.',
+    });
+  });
+
+  app.put('/api/audit-events/:id', requireSameOrigin, async (req: Request, res: Response) => {
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({ error: 'Central database (Supabase) is not configured.' });
+      return;
+    }
+    const authResult = await verifyToken(resolveAuthHeader(req), config);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    res.status(403).json({
+      error: 'Audit ledger is strictly append-only: UPDATE prohibited across all roles.',
+    });
+  });
+
+  app.patch('/api/audit-events/:id', requireSameOrigin, async (req: Request, res: Response) => {
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({ error: 'Central database (Supabase) is not configured.' });
+      return;
+    }
+    const authResult = await verifyToken(resolveAuthHeader(req), config);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    res.status(403).json({
+      error: 'Audit ledger is strictly append-only: PATCH prohibited across all roles.',
+    });
+  });
+
+  app.delete('/api/audit-events/:id', requireSameOrigin, async (req: Request, res: Response) => {
+    const config = getSupabaseConfig();
+    if (!config.configured) {
+      res.status(503).json({ error: 'Central database (Supabase) is not configured.' });
+      return;
+    }
+    const authResult = await verifyToken(resolveAuthHeader(req), config);
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error });
+      return;
+    }
+    res.status(403).json({
+      error: 'Audit ledger is strictly append-only: DELETE prohibited across all roles.',
+    });
+  });
 
   app.post(
     '/api/workspace/migrate',

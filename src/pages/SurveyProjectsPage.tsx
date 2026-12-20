@@ -158,7 +158,7 @@ export const SurveyProjectsPage: React.FC<{
                       <span>{srv.routes.map((r) => r.routeCode).join(', ')}</span>
                       <span aria-hidden="true">·</span>
                       <span>
-                        {srv.aircraftType} ({srv.seatingCapacity} seats)
+                        {srv.aircraftType} ({srv.aircraftCategory || 'unknown'}, {srv.seatingCapacity} seats)
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{srv.operatingSeason}</span>
@@ -167,6 +167,27 @@ export const SurveyProjectsPage: React.FC<{
                         {srv.startDate} to {srv.endDate}
                       </span>
                     </div>
+                    {srv.aircraftCategory !== 'aeroplane' && (
+                      <div className="mt-2 rounded border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
+                        <strong>
+                          Aircraft Category{' '}
+                          {!srv.aircraftCategory || srv.aircraftCategory === 'unknown'
+                            ? 'UNVERIFIED (Unknown)'
+                            : `${srv.aircraftCategory} — Requires Source Validation`}
+                          :
+                        </strong>{' '}
+                        Aeroplane CAT.POL.MAB.100(e) revised standard-mass proposals are blocked; descriptive statistics remain active.{' '}
+                        {permissions.canManageSurveys && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingSurvey(srv)}
+                            className="font-semibold underline hover:text-[#172B3A]"
+                          >
+                            Confirm category in Edit
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <p className="mt-2 text-xs text-[#64748B]">{srv.description}</p>
                   </div>
 

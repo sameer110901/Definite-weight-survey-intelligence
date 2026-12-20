@@ -13,13 +13,18 @@ import {
   evaluateSamplingPlan,
   getSamplingStatusLabel,
 } from '../engine/sampling';
-import { evaluateSampleSufficiency } from '../engine/statistics';
+import {
+  computeFlightInstanceId,
+  evaluateSampleSufficiency,
+} from '../engine/statistics';
 import type {
   AllAdultRatioMode,
   APrioriEstimateProvenance,
   CalculationMode,
   Direction,
+  FlightRatioEvidenceRow,
   PassengerCategory,
+  RatioEvidenceSourceKind,
   SamplingAllocationRow,
   SamplingPlan,
   Season,
@@ -1150,7 +1155,7 @@ export const SamplingPlannerPage: React.FC = () => {
                 </div>
               </div>
             </div>
-            {sufficiency?.baggageSufficiency && (
+            {sufficiency && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded border border-[#E2E8F0] bg-[#F5F7FA] px-3 py-2 text-[11px] text-[#172B3A]">
                 <span>
                   Baggage GM2 er:{' '}
@@ -1162,10 +1167,14 @@ export const SamplingPlannerPage: React.FC = () => {
                   (limit ≤{sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%) ·{' '}
                   {sufficiency.baggageSufficiency.actualPieces.toLocaleString()} /{' '}
                   {sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs
+                  {sufficiency.baggageSufficiency.unroundedMeanKg !== null &&
+                    ` · Unrounded mean: ${sufficiency.baggageSufficiency.unroundedMeanKg.toFixed(3)} kg (0.5 kg: ${
+                      sufficiency.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg !== null
+                        ? `${sufficiency.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg.toFixed(1)} kg`
+                        : `${sufficiency.baggageSufficiency.roundedStandardMassKg?.toFixed(1) ?? 'N/A'} kg Prov.`
+                    })`}
                 </span>
-                <StatusLabel
-                  status={sufficiency.baggageSufficiency.overallMet ? 'Met' : 'In Progress'}
-                />
+                <StatusLabel status={sufficiency.baggageSufficiency.status} />
               </div>
             )}
           </div>
@@ -1378,6 +1387,41 @@ export const SamplingPlannerPage: React.FC = () => {
 
             {ratioConfig.mode === 'alternative_custom' && (
               <>
+                <div className="sm:col-span-2">
+                  <label htmlFor="sp-ratio-ev-type" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                    Evidence Classification
+                  </label>
+                  <select
+                    id="sp-ratio-ev-type"
+                    value={ratioConfig.evidenceType || 'complete_flight_manifest'}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        allAdultRatioConfig: {
+                          ...ratioConfig,
+                          evidenceType: e.target.value as RatioEvidenceSourceKind,
+                        },
+                      })
+                    }
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="complete_flight_manifest">
+                      Complete flight manifest / passenger-category census (Eligible for GM3)
+                    </option>
+                    <option value="verified_full_flight_count">
+                      Verified full-flight operational count (Eligible for GM3)
+                    </option>
+                    <option value="sampled_survey_observations">
+                      Sampled survey observations (Diagnostic only — NOT valid GM3 manifest)
+                    </option>
+                    <option value="manual_estimate">
+                      Manually entered estimate (Unverified — NOT valid GM3 manifest)
+                    </option>
+                    <option value="other_documented_source">
+                      Other documented source (Requires authority assessment)
+                    </option>
+                  </select>
+                </div>
                 <div>
                   <label htmlFor="sp-ratio-male" className="mb-1 block text-xs font-medium text-[#172B3A]">
                     Proposed Male Share (%)
@@ -1470,6 +1514,145 @@ export const SamplingPlannerPage: React.FC = () => {
                     className="w-full rounded border border-[#E2E8F0] px-2.5 py-1.5 text-xs"
                   />
                 </div>
+                <div className="sm:col-span-2 rounded border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium text-[#10243A]">
+                      Import Full-Flight Manifest CSV ({ratioConfig.importedFlightRecords?.length || 0} flight record(s) attached)
+                    </span>
+                    <input
+                      id="sp-ratio-manifest-upload"
+                      type="file"
+                      accept=".csv,text/csv"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const text = await file.text();
+                        const lines = text
+                          .split(/\r?\n/)
+                          .map((l) => l.trim())
+                          .filter(Boolean);
+                        if (lines.length < 2) return;
+                        const header = lines[0].split(',').map((h) => h.trim().toLowerCase());
+                        const idxOf = (names: string[]) =>
+                          header.findIndex((h) => names.includes(h));
+                        const iDate = idxOf(['flightdate', 'date']);
+                        const iFlt = idxOf(['flightnumber', 'flight']);
+                        const iRte = idxOf(['routecode', 'route']);
+                        const iDir = idxOf(['direction', 'dir']);
+                        const iMale = idxOf(['adultmalecount', 'male', 'malecount']);
+                        const iFemale = idxOf(['adultfemalecount', 'female', 'femalecount']);
+                        const iTotal = idxOf(['totaladultcount', 'total', 'totalcount']);
+                        const iComp = idxOf(['completenessstatus', 'completeness']);
+                        const iRef = idxOf(['sourceref', 'source']);
+                        const iNotes = idxOf(['coveragenotes', 'notes']);
+                        const importedAt = new Date().toISOString();
+                        let checksumSha256 = '';
+                        try {
+                          const buf = await crypto.subtle.digest(
+                            'SHA-256',
+                            new TextEncoder().encode(text)
+                          );
+                          checksumSha256 = Array.from(new Uint8Array(buf))
+                            .map((b) => b.toString(16).padStart(2, '0'))
+                            .join('');
+                        } catch {
+                          checksumSha256 = '';
+                        }
+                        const parsed: FlightRatioEvidenceRow[] = [];
+                        for (let rowIdx = 1; rowIdx < lines.length; rowIdx++) {
+                          const cols = lines[rowIdx].split(',').map((c) => c.trim());
+                          const flightDate = iDate >= 0 ? cols[iDate] || '' : '';
+                          const flightNumber = iFlt >= 0 ? cols[iFlt] || '' : '';
+                          const routeCode = iRte >= 0 ? cols[iRte] || '' : '';
+                          const rawDir = iDir >= 0 ? cols[iDir] || 'Unknown' : 'Unknown';
+                          const direction: FlightRatioEvidenceRow['direction'] =
+                            rawDir === 'Outbound' || rawDir === 'Inbound' ? rawDir : 'Unknown';
+                          const adultMaleCount = iMale >= 0 ? Number(cols[iMale]) : NaN;
+                          const adultFemaleCount = iFemale >= 0 ? Number(cols[iFemale]) : NaN;
+                          const totalAdultCount =
+                            iTotal >= 0 && cols[iTotal] !== '' ? Number(cols[iTotal]) : undefined;
+                          const rawComp = iComp >= 0 ? cols[iComp] : '';
+                          const completenessStatus: FlightRatioEvidenceRow['completenessStatus'] =
+                            rawComp === 'Complete' || rawComp === 'Partial' || rawComp === 'Incomplete'
+                              ? rawComp
+                              : 'Complete';
+                          parsed.push({
+                            flightInstanceId: computeFlightInstanceId({
+                              date: flightDate,
+                              flightNumber,
+                              routeCode,
+                              direction,
+                            }),
+                            flightDate,
+                            flightNumber,
+                            routeCode,
+                            direction,
+                            adultMaleCount,
+                            adultFemaleCount,
+                            totalAdultCount,
+                            sourceRef: (iRef >= 0 ? cols[iRef] : '') || ratioConfig.evidenceSourceRef || file.name,
+                            checksumSha256: checksumSha256 || undefined,
+                            importedAt,
+                            completenessStatus,
+                            reviewerValidated: Boolean(ratioConfig.reviewerValidated),
+                            coverageNotes: iNotes >= 0 ? cols[iNotes] : undefined,
+                          });
+                        }
+                        setDraft((prev) => ({
+                          ...prev,
+                          allAdultRatioConfig: {
+                            ...(prev.allAdultRatioConfig || { mode: 'alternative_custom' }),
+                            mode: 'alternative_custom',
+                            importedFlightRecords: parsed,
+                            importedSourceName: file.name,
+                            importedAt,
+                            importedChecksumSha256: checksumSha256 || undefined,
+                            reviewerValidated: false,
+                          },
+                        }));
+                      }}
+                      className="text-[11px] text-[#475569]"
+                    />
+                  </div>
+                  <div className="text-[10px] text-[#64748B]">
+                    Required CSV columns: flightDate, flightNumber, routeCode, direction, adultMaleCount, adultFemaleCount, totalAdultCount, completenessStatus, sourceRef.
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E2E8F0] pt-2">
+                    <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-[#172B3A]">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(ratioConfig.reviewerValidated)}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            allAdultRatioConfig: {
+                              ...ratioConfig,
+                              reviewerValidated: e.target.checked,
+                              validatedAt: e.target.checked ? new Date().toISOString() : undefined,
+                            },
+                          })
+                        }
+                        className="h-3.5 w-3.5 accent-[#2463A6]"
+                      />
+                      <span>Reviewer validated complete manifest evidence</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={ratioConfig.reviewerName || ''}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          allAdultRatioConfig: {
+                            ...ratioConfig,
+                            reviewerName: e.target.value,
+                          },
+                        })
+                      }
+                      placeholder="Reviewer name / ref"
+                      className="rounded border border-[#E2E8F0] bg-white px-2 py-1 text-[11px]"
+                    />
+                  </div>
+                </div>
               </>
             )}
           </div>
@@ -1518,16 +1701,29 @@ export const SamplingPlannerPage: React.FC = () => {
                   </div>
                 </div>
                 {sufficiency.allAdultRatioAssessment.evidenceSourceType && (
-                  <div className="text-[11px] text-[#64748B]">
-                    Evidence source: {sufficiency.allAdultRatioAssessment.evidenceSourceType} ·{' '}
-                    Distinct flight instances:{' '}
-                    {sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount ??
-                      sufficiency.allAdultRatioAssessment.representativeFlightCount ??
-                      0}
-                    {sufficiency.allAdultRatioAssessment.evidenceVerified === false && (
-                      <span className="ml-1 font-medium text-[#D98B20]">
-                        — Unverified manual entry cannot satisfy GM3.
-                      </span>
+                  <div className="text-[11px] text-[#64748B] space-y-0.5">
+                    <div>
+                      Evidence source: {sufficiency.allAdultRatioAssessment.evidenceSourceType} ·{' '}
+                      Distinct flight instances:{' '}
+                      {sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount ??
+                        sufficiency.allAdultRatioAssessment.representativeFlightCount ??
+                        0}
+                      {sufficiency.allAdultRatioAssessment.evidenceVerified === false && (
+                        <span className="ml-1 font-medium text-[#D98B20]">
+                          — Unverified evidence cannot satisfy GM3.
+                        </span>
+                      )}
+                    </div>
+                    {sufficiency.allAdultRatioAssessment.percentileMethodology && (
+                      <div className="text-[10px]">
+                        Quantile method: {sufficiency.allAdultRatioAssessment.percentileMethodology}
+                      </div>
+                    )}
+                    {sufficiency.allAdultRatioAssessment.operatorAuthorityApprovalStatus && (
+                      <div className="text-[10px] font-medium text-[#475569]">
+                        Reviewer: {sufficiency.allAdultRatioAssessment.reviewerApprovalStatus || 'N/A'} ·{' '}
+                        {sufficiency.allAdultRatioAssessment.operatorAuthorityApprovalStatus}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1539,10 +1735,20 @@ export const SamplingPlannerPage: React.FC = () => {
               </div>
 
               <div className="rounded border border-[#E2E8F0] bg-[#F8FAFC] p-3 text-[11px] text-[#334155] space-y-1">
-                <div className="font-semibold text-[#10243A]">
-                  Aircraft-Seat Applicability (Distinct from Sample-Size Floor)
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[#10243A]">
+                    Aircraft-Seat Applicability (Distinct from Sample-Size Floor)
+                  </span>
+                  <StatusLabel
+                    status={
+                      sufficiency.aircraftApplicability.applicableRuleSet === 'easa_aeroplane'
+                        ? 'Verified'
+                        : 'Unverified / Source Validation'
+                    }
+                  />
                 </div>
                 <div>
+                  Category: <strong>{sufficiency.aircraftApplicability.aircraftCategory}</strong> ·{' '}
                   Small-aeroplane band: <strong>{sufficiency.aircraftApplicability.smallAeroplaneBandLabel}</strong>
                 </div>
                 <div>

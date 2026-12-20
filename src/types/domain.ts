@@ -80,9 +80,13 @@ export interface APrioriEstimateProvenance {
 export interface ClusterAssessment {
   distinctFlightCount: number;
   observationCount: number;
+  missingFlightIdentifierCount?: number;
+  missingFlightDateCount?: number;
   meanObservationsPerFlight: number;
   maxFlightSharePct: number;
   maxFlightNumber: string | null;
+  maxFlightInstanceId?: string | null;
+  flightInstanceKeyFormat?: string;
   concentrationLevel: 'Low' | 'Moderate' | 'High' | 'Single Flight' | 'None';
   inferenceMethod: 'Unadjusted (assumes independent observations)';
   clusterAdjustedComputed: false;
@@ -113,6 +117,13 @@ export type AllAdultRatioMode =
   | 'holiday_50_50'
   | 'alternative_custom';
 
+export type RatioEvidenceSourceKind =
+  | 'complete_flight_manifest'
+  | 'verified_full_flight_count'
+  | 'sampled_survey_observations'
+  | 'manual_estimate'
+  | 'other_documented_source';
+
 export interface FlightRatioEvidenceRow {
   flightInstanceId: string;
   flightNumber: string;
@@ -122,6 +133,15 @@ export interface FlightRatioEvidenceRow {
   operator?: string;
   adultMaleCount: number;
   adultFemaleCount: number;
+  totalAdultCount?: number;
+  sourceRef?: string;
+  checksumSha256?: string;
+  importedAt?: string;
+  completenessStatus?: 'Complete' | 'Partial' | 'Incomplete';
+  reviewerValidated?: boolean;
+  reviewerName?: string;
+  validatedAt?: string;
+  coverageNotes?: string;
 }
 
 export interface FlightRatioDistribution {
@@ -132,12 +152,14 @@ export interface FlightRatioDistribution {
   maxMalePct: number;
 }
 
-export type AircraftCategory = 'aeroplane' | 'helicopter' | 'other';
+export type AircraftCategory = 'aeroplane' | 'helicopter' | 'other' | 'unknown';
 
 export interface AircraftApplicabilityResult {
   aircraftCategory: AircraftCategory;
   seatingCapacity: number;
   applicableRuleSet: 'easa_aeroplane' | 'requires_source_validation';
+  applicable: boolean;
+  verificationStatus: 'VERIFIED' | 'UNVERIFIED / REQUIRES SOURCE VALIDATION';
   separateMaleFemaleRevisedAllowed: boolean;
   allAdultRevisedAllowed: boolean;
   smallAeroplaneIncrementKg: number;
@@ -149,6 +171,7 @@ export interface AircraftApplicabilityResult {
 
 export interface AllAdultRatioConfig {
   mode: AllAdultRatioMode;
+  evidenceType?: RatioEvidenceSourceKind;
   customMaleSharePct?: number;
   customFemaleSharePct?: number;
   representativeFlightCount?: number;
@@ -159,6 +182,10 @@ export interface AllAdultRatioConfig {
   importedSourceName?: string;
   importedAt?: string;
   importedChecksumSha256?: string;
+  reviewerValidated?: boolean;
+  reviewerName?: string;
+  validatedAt?: string;
+  coverageNotes?: string;
 }
 
 export interface AllAdultRatioAssessment {
@@ -188,14 +215,25 @@ export interface AllAdultRatioAssessment {
   pooledVsRatioDeltaKg?: number | null;
   ratioWeightedStatus?: 'Valid' | 'Provisional' | 'Unavailable';
   ratioWeightedNote?: string;
-  // Stage F4: Evidence-based alternative ratio provenance
+  // Stage F4 / F.1.4: Evidence-based alternative ratio provenance
   distinctFlightInstanceCount?: number;
+  evidenceCategory?: 'standard_reference' | RatioEvidenceSourceKind;
   evidenceSourceType?:
     | 'standard_reference'
     | 'individual_flight_observations'
     | 'imported_flight_summary'
-    | 'manual_entry_unverified';
+    | 'manual_entry_unverified'
+    | RatioEvidenceSourceKind;
   evidenceVerified?: boolean;
+  reviewerValidated?: boolean;
+  reviewerApprovalStatus?: 'Approved' | 'Pending Reviewer Validation' | 'Not Required';
+  operatorAuthorityApprovalStatus?: string;
+  percentileMethodology?: string;
+  integrityErrors?: string[];
+  duplicateFlightInstanceIds?: string[];
+  incompleteFlightCount?: number;
+  missingIdentifierFlightCount?: number;
+  populationMismatchCount?: number;
   flightRatioDistribution?: FlightRatioDistribution | null;
 }
 
@@ -212,17 +250,85 @@ export interface EasaRelativeAccuracyResult {
   clusterLimitationNote: string;
 }
 
+export type BaggageSufficiencyStatus =
+  | 'NOT REQUIRED'
+  | 'NOT PROVIDED'
+  | 'INCOMPLETE'
+  | 'NOT MET'
+  | 'MET'
+  | 'REVIEW REQUIRED';
+
 export interface BaggageSufficiencyResult {
+  requiredForSurveyType: boolean;
+  status: BaggageSufficiencyStatus;
   actualPieces: number;
+  excludedOrInvalidPieces: number;
   minimumRequiredPieces: number;
   statisticalSamplePieces: number | null;
   finalRequiredPieces: number;
+  unroundedMeanKg: number | null;
+  roundedStandardMassKg: number | null;
+  roundingMethodology: string;
+  calculationSource: string;
+  regulatoryRef: string;
   achievedRelativeAccuracyPct: number | null;
   targetRelativeAccuracyPct: number;
   minimumMet: boolean;
   accuracyTargetMet: boolean;
   overallMet: boolean;
+  blocksRegulatorySufficiency: boolean;
+  rationale: string;
   outstandingNote: string;
+}
+
+export type RevisedMassEligibilityStatus =
+  | 'Eligible (Pending Authority Approval)'
+  | 'Provisional'
+  | 'Unavailable';
+
+export interface StatisticalSufficiencyOutcome {
+  scope: 'passenger' | 'checked_baggage' | 'combined';
+  status: 'Met' | 'Partially Met' | 'Not Met' | 'Incomplete';
+  passengerRequired: boolean;
+  baggageRequired: boolean;
+  allAdultStatMet: boolean | null;
+  maleStatMet: boolean | null;
+  femaleStatMet: boolean | null;
+  baggageStatMet: boolean | null;
+  summary: string;
+  outstandingStatisticalRequirements: string[];
+}
+
+export interface StandardMassCategoryEligibility {
+  key:
+    | 'allAdultMean'
+    | 'maleMean'
+    | 'femaleMean'
+    | 'checkedBaggageMean'
+    | 'ratioWeightedAllAdultMean';
+  label: string;
+  eligibilityStatus: RevisedMassEligibilityStatus;
+  isEligibleForProposal: boolean;
+  authorityApprovalStatus: 'Competent Authority Review Pending (Never Automated)';
+  unroundedMeanKg: number | null;
+  provisionalEstimateKg: number | null;
+  proposedStandardMassKg: number | null;
+  roundingMethodology: string;
+  calculationSource: string;
+  regulatoryRef: string;
+  missingConditions: string[];
+  note: string;
+}
+
+export interface RevisedStandardMassEligibilityReport {
+  anyRevisedMassEligible: boolean;
+  authorityApprovalAutomated: false;
+  authorityNotice: string;
+  allAdultMean: StandardMassCategoryEligibility;
+  maleMean: StandardMassCategoryEligibility;
+  femaleMean: StandardMassCategoryEligibility;
+  checkedBaggageMean: StandardMassCategoryEligibility;
+  ratioWeightedAllAdultMean: StandardMassCategoryEligibility;
 }
 
 export interface EquipmentCriterionCheck {
@@ -419,6 +525,8 @@ export interface Survey {
   surveyType: SurveyType;
   status: SurveyStatus;
   aircraftType: string;
+  aircraftCategory?: AircraftCategory;
+  aircraftCategoryConfirmed?: boolean;
   seatingCapacity: number;
   cabinConfiguration: string;
   flightCategory: 'Long-Haul' | 'Medium-Haul' | 'Short-Haul' | 'Regional';
@@ -821,6 +929,7 @@ export interface GeneratedReport {
   telemetryProvenance?: TelemetryProvenance;
   calculationMode?: CalculationMode;
   regulatoryEdition?: string;
+  calculationRunRef?: string;
 }
 
 export interface AuditEvent {
@@ -862,6 +971,20 @@ export interface AuditEvent {
   newValue?: string;
 }
 
+export interface RegulatorySourceEntry {
+  id: string;
+  title: string;
+  reference: string;
+  version: string;
+  publicationDate: string;
+  effectiveDate: string;
+  applicableCalculation: string;
+  verificationDate: string;
+  reviewer: string;
+  openQuestions: string;
+  verifiedStatus: 'Verified' | 'Needs Legal/Authority Review' | 'Informational';
+}
+
 export interface AppSettings {
   preferredMassUnit: 'kg' | 'lb';
   retentionDays: number;
@@ -871,6 +994,7 @@ export interface AppSettings {
   qualityThresholds: QualityThresholds;
   methodology: MethodologyConfig;
   methodologyProfiles: MethodologyConfig[];
+  regulatorySources?: RegulatorySourceEntry[];
 }
 
 // ============================================================================

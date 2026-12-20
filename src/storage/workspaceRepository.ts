@@ -70,6 +70,47 @@ export interface AuthSessionResponse {
   error?: string;
 }
 
+export interface AuthoritativeAuditEventItem {
+  id: string;
+  organisationId: string;
+  actorId: string | null;
+  actorRole: string | null;
+  action: string;
+  entityType: string;
+  entityId: string;
+  occurredAt: string;
+  surveyId?: string | null;
+  summary?: string | null;
+  previousValue?: string | null;
+  newValue?: string | null;
+  correctionOfEventId?: string | null;
+  correctionReason?: string | null;
+  isLegacyImported: boolean;
+  legacyActorName?: string | null;
+  legacyActorRole?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AuditEventsListResponse {
+  ok: boolean;
+  organisationId: string | null;
+  events: AuthoritativeAuditEventItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  hasUnmigratedLegacy: boolean;
+  unmigratedLegacyCount: number;
+  error?: string;
+}
+
+export interface LegacyAuditMigrationResponse {
+  ok: boolean;
+  migratedCount: number;
+  skippedExistingCount: number;
+  totalEmbeddedCount: number;
+  message: string;
+}
+
 export interface WorkspaceRepositoryOptions {
   mode: 'demo' | 'production';
   organisationId?: string | null;
@@ -287,7 +328,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       }
     },
 
-    async loadWorkspace(): Promise<WorkspaceLoadResult> {
+    async loadWorkspace(loadOptions?: { signal?: AbortSignal }): Promise<WorkspaceLoadResult> {
       if (options.mode === 'demo') {
         try {
           const raw =
@@ -342,7 +383,12 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       try {
         const res = await fetchWithSessionRefresh(
           `/api/workspace?organisationId=${encodeURIComponent(options.organisationId)}`,
-          { headers: authHeaders(), credentials: 'include', cache: 'no-store' }
+          {
+            headers: authHeaders(),
+            credentials: 'include',
+            cache: 'no-store',
+            signal: loadOptions?.signal,
+          }
         );
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { error?: string };
@@ -587,6 +633,135 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
           checksumSha256: null,
           recordCounts: {},
           message: 'Network error during migration. Local workspace was preserved.',
+        };
+      }
+    },
+
+    async listAuditEvents(params: {
+      page?: number;
+      pageSize?: number;
+      surveyId?: string | null;
+    } = {}): Promise<AuditEventsListResponse> {
+      const page = Math.max(1, Math.floor(params.page ?? 1));
+      const pageSize = Math.min(100, Math.max(1, Math.floor(params.pageSize ?? 25)));
+      if (options.mode !== 'production' || !options.organisationId || !hasAuthCredential()) {
+        return {
+          ok: false,
+          organisationId: options.organisationId || null,
+          events: [],
+          total: 0,
+          page,
+          pageSize,
+          hasUnmigratedLegacy: false,
+          unmigratedLegacyCount: 0,
+          error: 'Authoritative audit ledger is only available in signed-in production mode.',
+        };
+      }
+      try {
+        const qs = new URLSearchParams({
+          organisationId: options.organisationId,
+          page: String(page),
+          pageSize: String(pageSize),
+        });
+        if (params.surveyId) {
+          qs.set('surveyId', params.surveyId);
+        }
+        const res = await fetchWithSessionRefresh(`/api/audit-events?${qs.toString()}`, {
+          headers: authHeaders(),
+          credentials: 'include',
+          cache: 'no-store',
+        });
+        if (!res.ok) {
+          const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+          return {
+            ok: false,
+            organisationId: options.organisationId,
+            events: [],
+            total: 0,
+            page,
+            pageSize,
+            hasUnmigratedLegacy: false,
+            unmigratedLegacyCount: 0,
+            error: errJson.error || `Failed to load audit events (HTTP ${res.status}).`,
+          };
+        }
+        const data = (await res.json()) as {
+          organisationId: string;
+          events: AuthoritativeAuditEventItem[];
+          total: number;
+          page: number;
+          pageSize: number;
+          hasUnmigratedLegacy: boolean;
+          unmigratedLegacyCount: number;
+        };
+        return {
+          ok: true,
+          organisationId: data.organisationId,
+          events: data.events || [],
+          total: Number(data.total ?? 0),
+          page: Number(data.page ?? page),
+          pageSize: Number(data.pageSize ?? pageSize),
+          hasUnmigratedLegacy: Boolean(data.hasUnmigratedLegacy),
+          unmigratedLegacyCount: Number(data.unmigratedLegacyCount ?? 0),
+        };
+      } catch {
+        return {
+          ok: false,
+          organisationId: options.organisationId,
+          events: [],
+          total: 0,
+          page,
+          pageSize,
+          hasUnmigratedLegacy: false,
+          unmigratedLegacyCount: 0,
+          error: 'Network error while fetching authoritative audit ledger.',
+        };
+      }
+    },
+
+    async migrateLegacyAuditEvents(): Promise<LegacyAuditMigrationResponse> {
+      if (options.mode !== 'production' || !options.organisationId || !hasAuthCredential()) {
+        return {
+          ok: false,
+          migratedCount: 0,
+          skippedExistingCount: 0,
+          totalEmbeddedCount: 0,
+          message: 'Sign in and select an authorised organisation first.',
+        };
+      }
+      try {
+        const res = await fetchWithSessionRefresh('/api/audit-events/migrate-legacy', {
+          method: 'POST',
+          headers: authHeaders(),
+          credentials: 'include',
+          body: JSON.stringify({ organisationId: options.organisationId }),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<LegacyAuditMigrationResponse> & {
+          error?: string;
+        };
+        if (!res.ok) {
+          return {
+            ok: false,
+            migratedCount: 0,
+            skippedExistingCount: 0,
+            totalEmbeddedCount: 0,
+            message: data.error || `Legacy audit migration failed (HTTP ${res.status}).`,
+          };
+        }
+        return {
+          ok: true,
+          migratedCount: Number(data.migratedCount ?? 0),
+          skippedExistingCount: Number(data.skippedExistingCount ?? 0),
+          totalEmbeddedCount: Number(data.totalEmbeddedCount ?? 0),
+          message: data.message || 'Legacy audit migration completed.',
+        };
+      } catch {
+        return {
+          ok: false,
+          migratedCount: 0,
+          skippedExistingCount: 0,
+          totalEmbeddedCount: 0,
+          message: 'Network error while migrating legacy audit history.',
         };
       }
     },

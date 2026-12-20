@@ -1320,3 +1320,441 @@ test('Stage F5: Multi-org station registry enforces per-station auth, blocks cro
   });
 });
 
+test('Stage F.1.2: Authoritative audit SQL migration enforces all-role immutability (including Administrator), revokes browser INSERT, and commits workspace+audit atomically', () => {
+  const migrationPath = resolve(
+    process.cwd(),
+    'supabase/migrations/202612200001_stage_f1_authoritative_audit.sql'
+  );
+  const sql = readFileSync(migrationPath, 'utf8').toLowerCase();
+
+  assert.ok(sql.includes('save_workspace_with_audit'));
+  assert.ok(sql.includes('migrate_embedded_audit_events'));
+  assert.ok(sql.includes('is_legacy_imported'));
+  assert.ok(sql.includes('revoke insert, update, delete on public.audit_events from authenticated'));
+  assert.ok(sql.includes('create policy audit_update_blocked on public.audit_events'));
+  assert.ok(sql.includes('create policy audit_delete_blocked on public.audit_events'));
+
+  // Verify embedded auditEvents immutability check runs BEFORE Administrator early return
+  const immutabilityIdx = sql.indexOf("jsonb_array_preserves_existing_by_id(p_existing->'auditevents'");
+  const adminReturnIdx = sql.indexOf("if p_role = 'administrator' then");
+  assert.ok(immutabilityIdx > 0 && adminReturnIdx > immutabilityIdx,
+    'Embedded auditEvents immutability must precede Administrator early return in SQL function');
+});
+
+test('Stage F.1.2: Adversarial audit ledger suite — blocks Admin edit/delete, direct client inserts, spoofing, cross-org, unlinked corrections, and rolls back on audit DB failure', async () => {
+  const backend = new InMemoryTestWorkspaceBackend();
+  backend.seedMembership({ userId: 'u-admin', organisationId: 'org-aud', role: 'Administrator', status: 'active' });
+  backend.seedMembership({ userId: 'u-collector', organisationId: 'org-aud', role: 'Data Collector', status: 'active' });
+  backend.seedMembership({ userId: 'u-analyst', organisationId: 'org-aud', role: 'Data Analyst', status: 'active' });
+  backend.seedMembership({ userId: 'u-other', organisationId: 'org-other', role: 'Administrator', status: 'active' });
+
+  const { app } = createServerApp({
+    supabaseConfigOverride: TEST_CONFIG,
+    workspaceBackend: backend,
+    verifyTokenOverride: async (authHeader) => {
+      if (authHeader === 'Bearer tok-admin') return { ok: true, user: { id: 'u-admin', email: 'admin@org.test' }, token: 'tok-admin' };
+      if (authHeader === 'Bearer tok-col') return { ok: true, user: { id: 'u-collector', email: 'col@org.test' }, token: 'tok-col' };
+      if (authHeader === 'Bearer tok-ana') return { ok: true, user: { id: 'u-analyst', email: 'ana@org.test' }, token: 'tok-ana' };
+      if (authHeader === 'Bearer tok-other') return { ok: true, user: { id: 'u-other', email: 'other@org2.test' }, token: 'tok-other' };
+      return { ok: false, status: 401, error: 'Unauthorized' };
+    },
+  });
+
+  const initialPayload = {
+    organisation: { id: 'org-aud', name: 'Audit Air' },
+    users: [{ id: 'u-admin', role: 'Administrator' }],
+    settings: { requireVerifiedCalibration: true },
+    stationIntegrationSettings: { mode: 'simulator' },
+    surveys: [{ id: 'srv-aud', name: 'Winter Survey', status: 'In Progress' }],
+    samplingPlans: {},
+    devices: [],
+    calibrationRecords: [],
+    smartStations: [],
+    checklistBySurvey: {},
+    reports: [],
+    issueOverrides: {},
+    representativenessReviews: {},
+    passengerMeasurements: [{ id: 'pm-1', surveyId: 'srv-aud', measuredMassKg: 77.5 }],
+    baggageMeasurements: [],
+    auditEvents: [
+      {
+        id: 'aud-legacy-1',
+        timestamp: '2026-10-01T12:00:00.000Z',
+        userId: 'u-admin',
+        userName: 'Legacy Admin',
+        userRole: 'Administrator',
+        surveyId: 'srv-aud',
+        actionType: 'Survey Created',
+        entityId: 'srv-aud',
+        summary: 'Legacy embedded creation record',
+      },
+    ],
+  };
+
+  await withServer(app, async (base) => {
+    const put = (token: string, expectedRevision: number, payload: unknown, extra: Record<string, unknown> = {}) =>
+      fetch(`${base}/api/workspace`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organisationId: 'org-aud',
+          expectedRevision,
+          schemaVersion: 2,
+          payload,
+          ...extra,
+        }),
+      });
+
+    // Seed workspace rev 1 cleanly -> atomically writes snapshot + server-derived audit event
+    const initRes = await put('tok-admin', 0, initialPayload);
+    assert.equal(initRes.status, 200);
+    const initJson = (await initRes.json()) as { revision: number; recordedAuditCount: number };
+    assert.equal(initJson.revision, 1);
+    assert.ok(initJson.recordedAuditCount >= 1);
+
+    // 1. Administrator attempting to EDIT an old embedded audit record -> 403
+    const adminEditEmbedded = await put('tok-admin', 1, {
+      ...initialPayload,
+      auditEvents: [{ ...initialPayload.auditEvents[0], summary: 'Tampered by Admin' }],
+    });
+    assert.equal(adminEditEmbedded.status, 403);
+
+    // 2. Administrator attempting to DELETE an old embedded audit record -> 403
+    const adminDeleteEmbedded = await put('tok-admin', 1, {
+      ...initialPayload,
+      auditEvents: [],
+    });
+    assert.equal(adminDeleteEmbedded.status, 403);
+
+    // Direct HTTP PUT/PATCH/DELETE on /api/audit-events/:id by Administrator -> 403
+    assert.equal(
+      (await fetch(`${base}/api/audit-events/aud-1`, { method: 'PUT', headers: { Authorization: 'Bearer tok-admin' } })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${base}/api/audit-events/aud-1`, { method: 'DELETE', headers: { Authorization: 'Bearer tok-admin' } })).status,
+      403
+    );
+    const backendMutateCheck = await backend.mutateOrDeleteAuditEvent('org-aud', 'u-admin', 'aud-1', 'DELETE');
+    assert.equal(backendMutateCheck.ok, false);
+    assert.equal(backendMutateCheck.status, 403);
+
+    // 3. Data Collector attempting to edit audit history -> 403
+    const colEditAudit = await put('tok-col', 1, {
+      ...initialPayload,
+      auditEvents: [{ ...initialPayload.auditEvents[0], summary: 'Collector tamper' }],
+    });
+    assert.equal(colEditAudit.status, 403);
+    assert.equal(
+      (await fetch(`${base}/api/audit-events/aud-1`, { method: 'PATCH', headers: { Authorization: 'Bearer tok-col' } })).status,
+      403
+    );
+
+    // 4. Data Analyst attempting to directly POST a fabricated approval event -> 403
+    const analystDirectPost = await fetch(`${base}/api/audit-events`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-ana', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        organisationId: 'org-aud',
+        action: 'Regulatory Approval Granted',
+        entityType: 'survey',
+        entityId: 'srv-aud',
+      }),
+    });
+    assert.equal(analystDirectPost.status, 403);
+
+    // 5. User attempting to supply another person's actorId -> 403
+    const impersonateActor = await put('tok-ana', 1, initialPayload, {
+      auditContext: {
+        organisationId: 'org-aud',
+        actorId: 'u-admin',
+        action: 'Sampling Plan Updated',
+        entityType: 'sampling_plan',
+        entityId: 'srv-aud',
+      },
+    });
+    assert.equal(impersonateActor.status, 403);
+
+    // 6. User attempting cross-organisation audit context or cross-org read -> 403
+    const crossOrgWrite = await put('tok-admin', 1, initialPayload, {
+      auditContext: {
+        organisationId: 'org-other',
+        action: 'Workspace Updated',
+        entityType: 'workspace',
+        entityId: 'org-other',
+      },
+    });
+    assert.equal(crossOrgWrite.status, 403);
+    const crossOrgRead = await fetch(`${base}/api/audit-events?organisationId=org-aud`, {
+      headers: { Authorization: 'Bearer tok-other' },
+    });
+    assert.equal(crossOrgRead.status, 403);
+
+    // 7. Correction without reason -> 400
+    const missingReason = await put('tok-admin', 1, initialPayload, {
+      auditContext: {
+        organisationId: 'org-aud',
+        action: 'Measurement Corrected',
+        entityType: 'passenger_measurement',
+        entityId: 'pm-1',
+        correctionOfEventId: 'aud-base',
+      },
+    });
+    assert.equal(missingReason.status, 400);
+
+    // 8. Correction without original event reference -> 400
+    const missingOrigRef = await put('tok-admin', 1, initialPayload, {
+      auditContext: {
+        organisationId: 'org-aud',
+        action: 'Measurement Amended',
+        entityType: 'passenger_measurement',
+        entityId: 'pm-1',
+        correctionReason: 'Scale zero drift fix',
+      },
+    });
+    assert.equal(missingOrigRef.status, 400);
+
+    // 9. Browser submitting a fabricated role -> 403
+    const spoofedRole = await put('tok-col', 1, initialPayload, {
+      auditContext: {
+        organisationId: 'org-aud',
+        actorRole: 'Administrator',
+        action: 'Measurement Added',
+        entityType: 'passenger_measurement',
+        entityId: 'pm-2',
+      },
+    });
+    assert.equal(spoofedRole.status, 403);
+
+    // 10. Database failure during an audited operation -> workspace mutation rolls back atomically!
+    backend.setAuditFailureSimulation(true);
+    const failedAuditSave = await put('tok-col', 1, {
+      ...initialPayload,
+      passengerMeasurements: [
+        ...initialPayload.passengerMeasurements,
+        { id: 'pm-uncommitted', surveyId: 'srv-aud', measuredMassKg: 90.2 },
+      ],
+    });
+    assert.equal(failedAuditSave.status, 502);
+    // Confirm revision stayed at 1 and pm-uncommitted was NOT persisted
+    const afterFailureSnap = await backend.getSnapshot('org-aud');
+    assert.equal(afterFailureSnap?.revision, 1);
+    assert.equal(
+      ((afterFailureSnap?.payload as { passengerMeasurements: Array<{ id: string }> }).passengerMeasurements).length,
+      1
+    );
+
+    // 11. Valid collector append commits atomically and appears in paginated GET /api/audit-events
+    const validAppend = await put('tok-col', 1, {
+      ...initialPayload,
+      passengerMeasurements: [
+        ...initialPayload.passengerMeasurements,
+        { id: 'pm-2', surveyId: 'srv-aud', measuredMassKg: 82.4 },
+      ],
+    });
+    assert.equal(validAppend.status, 200);
+
+    const ledgerPage1 = await fetch(`${base}/api/audit-events?organisationId=org-aud&page=1&pageSize=10`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    assert.equal(ledgerPage1.status, 200);
+    const ledgerJson = (await ledgerPage1.json()) as {
+      events: Array<{ actorId: string | null; actorRole: string | null; action: string; entityId: string; isLegacyImported: boolean }>;
+      total: number;
+      hasUnmigratedLegacy: boolean;
+      unmigratedLegacyCount: number;
+    };
+    assert.equal(ledgerJson.total, 2);
+    assert.equal(ledgerJson.hasUnmigratedLegacy, true);
+    assert.equal(ledgerJson.unmigratedLegacyCount, 1);
+    assert.ok(
+      ledgerJson.events.some(
+        (e) => e.actorId === 'u-collector' && e.actorRole === 'Data Collector' && e.entityId === 'pm-2' && !e.isLegacyImported
+      ),
+      'Verified collector action must appear in authoritative ledger with server-derived identity/role'
+    );
+
+    // 12. Idempotent legacy audit migration: preserves ID/timestamp/summary, marks isLegacyImported=true, never fabricates UUIDs, zero duplicates on re-run
+    const mig1 = await fetch(`${base}/api/audit-events/migrate-legacy`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ organisationId: 'org-aud' }),
+    });
+    assert.equal(mig1.status, 200);
+    const mig1Json = (await mig1.json()) as { migratedCount: number; skippedExistingCount: number };
+    assert.equal(mig1Json.migratedCount, 1);
+    assert.equal(mig1Json.skippedExistingCount, 0);
+
+    const mig2 = await fetch(`${base}/api/audit-events/migrate-legacy`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ organisationId: 'org-aud' }),
+    });
+    assert.equal(mig2.status, 200);
+    const mig2Json = (await mig2.json()) as { migratedCount: number; skippedExistingCount: number };
+    assert.equal(mig2Json.migratedCount, 0);
+    assert.equal(mig2Json.skippedExistingCount, 1);
+
+    const ledgerAfterMig = await fetch(`${base}/api/audit-events?organisationId=org-aud&page=1&pageSize=10`, {
+      headers: { Authorization: 'Bearer tok-admin' },
+    });
+    const afterMigJson = (await ledgerAfterMig.json()) as {
+      events: Array<{ id: string; actorId: string | null; isLegacyImported: boolean; legacyActorName: string | null; occurredAt: string }>;
+      total: number;
+      hasUnmigratedLegacy: boolean;
+    };
+    assert.equal(afterMigJson.total, 3);
+    assert.equal(afterMigJson.hasUnmigratedLegacy, false);
+    const migratedRec = afterMigJson.events.find((e) => e.id === 'aud-legacy-1');
+    assert.ok(migratedRec);
+    assert.equal(migratedRec?.isLegacyImported, true);
+    assert.equal(migratedRec?.actorId, null);
+    assert.equal(migratedRec?.legacyActorName, 'Legacy Admin');
+    assert.equal(migratedRec?.occurredAt, '2026-10-01T12:00:00.000Z');
+  });
+});
+
+test('Stage F.1.6: /api/workspace supports 10,000-record (~8-9 MB) snapshots under 12 MB cap, rejects >12 MB with 413, and caps general /api/* at 256 KB', async () => {
+  const backend = new InMemoryTestWorkspaceBackend();
+  backend.seedMembership({ userId: 'u-scale', organisationId: 'org-scale', role: 'Administrator', status: 'active' });
+
+  const { app } = createServerApp({
+    supabaseConfigOverride: TEST_CONFIG,
+    workspaceBackend: backend,
+    verifyTokenOverride: async (authHeader) => {
+      if (authHeader === 'Bearer tok-scale') {
+        return { ok: true, user: { id: 'u-scale', email: 'scale@air.test' }, token: 'tok-scale' };
+      }
+      return { ok: false, status: 401, error: 'Unauthorized' };
+    },
+  });
+
+  // Construct realistic 10,000-record workspace (~8-9 MB JSON)
+  const pax10k = Array.from({ length: 10_000 }, (_, i) => ({
+    id: `PM-SCALE-${String(i).padStart(5, '0')}`,
+    surveyId: 'srv-scale',
+    date: `2026-11-${String((i % 28) + 1).padStart(2, '0')}`,
+    time: '10:15',
+    flightNumber: `DW${100 + (i % 50)}`,
+    originAirport: 'MUC',
+    destinationAirport: 'BKK',
+    routeCode: 'MUC-BKK',
+    direction: i % 2 === 0 ? 'Outbound' : 'Inbound',
+    season: 'Autumn',
+    aircraftType: 'A350-900',
+    passengerCategory: i % 3 === 0 ? 'Female' : 'Male',
+    measuredMassKg: 72 + (i % 30),
+    originalMassKg: 72 + (i % 30),
+    unit: 'kg',
+    personalBelongingsIncluded: 'Yes',
+    handBaggageIncluded: 'Yes',
+    deviceId: 'DW-SC-01',
+    operatorId: 'OP-101',
+    measurementLocation: 'Gate H24 Jetbridge',
+    calibrationStatus: 'Verified',
+    notes: 'Realistic 10k passenger measurement payload row for Stage F.1.6 HTTP test',
+    qualityStatus: 'Valid',
+    isFlagged: false,
+    isExcluded: false,
+    correctionHistory: [],
+    createdAt: '2026-11-10T10:15:00.000Z',
+  }));
+
+  const body10k = JSON.stringify({
+    organisationId: 'org-scale',
+    expectedRevision: 0,
+    schemaVersion: 2,
+    payload: {
+      organisation: { id: 'org-scale', name: 'Scale Air' },
+      surveys: [{ id: 'srv-scale', name: 'Scale Survey', aircraftCategory: 'aeroplane' }],
+      passengerMeasurements: pax10k,
+      baggageMeasurements: [],
+    },
+  });
+  const bytes10k = Buffer.byteLength(body10k, 'utf8');
+  assert.ok(bytes10k > 4_000_000 && bytes10k < 12 * 1024 * 1024, `Expected 10k snapshot between 4 MB and 12 MB, got ${bytes10k}`);
+
+  // Construct >12 MB oversized workspace request
+  const oversizedBlob = 'X'.repeat(12 * 1024 * 1024 + 64_000);
+  const bodyOver12Mb = JSON.stringify({
+    organisationId: 'org-scale',
+    expectedRevision: 1,
+    schemaVersion: 2,
+    payload: { oversizedBlob },
+  });
+
+  // Construct >256 KB non-workspace request
+  const bodyOver256Kb = JSON.stringify({
+    organisationId: 'org-scale',
+    notes: 'Y'.repeat(300_000),
+  });
+
+  await withServer(app, async (base) => {
+    const put10k = await fetch(`${base}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer tok-scale', 'Content-Type': 'application/json' },
+      body: body10k,
+    });
+    assert.equal(put10k.status, 200);
+    const putJson = (await put10k.json()) as { ok: boolean; revision: number };
+    assert.equal(putJson.ok, true);
+    assert.equal(putJson.revision, 1);
+
+    const get10k = await fetch(`${base}/api/workspace?organisationId=org-scale`, {
+      headers: { Authorization: 'Bearer tok-scale' },
+    });
+    assert.equal(get10k.status, 200);
+    const getJson = (await get10k.json()) as {
+      snapshot: { payload: { passengerMeasurements: unknown[] } };
+    };
+    assert.equal(getJson.snapshot.payload.passengerMeasurements.length, 10_000);
+
+    const over12Res = await fetch(`${base}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer tok-scale', 'Content-Type': 'application/json' },
+      body: bodyOver12Mb,
+    });
+    assert.equal(over12Res.status, 413);
+    const over12Json = (await over12Res.json()) as { error: string };
+    assert.ok(over12Json.error.includes('12 MB'));
+
+    const nonWorkspaceRes = await fetch(`${base}/api/audit-events/migrate-legacy`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok-scale', 'Content-Type': 'application/json' },
+      body: bodyOver256Kb,
+    });
+    assert.equal(nonWorkspaceRes.status, 413);
+    const nonWsJson = (await nonWorkspaceRes.json()) as { error: string };
+    assert.ok(nonWsJson.error.includes('256 KB'));
+  });
+});
+
+test('Stage F.1.6: Normalized PostgreSQL migration defines additive org-scoped tables, RLS, backfill, and parity checks', () => {
+  const migrationPath = resolve(
+    process.cwd(),
+    'supabase/migrations/202612200002_stage_f1_normalized_tables.sql'
+  );
+  const sql = readFileSync(migrationPath, 'utf8').toLowerCase();
+
+  for (const table of [
+    'public.surveys',
+    'public.sampling_plans',
+    'public.devices',
+    'public.calibration_records',
+    'public.passenger_measurements',
+    'public.baggage_measurements',
+    'public.quality_issues',
+    'public.calculation_runs',
+    'public.reports',
+  ]) {
+    assert.ok(sql.includes(table), `Missing table ${table} in 202612200002`);
+  }
+  assert.ok(sql.includes('organisation_id text not null'));
+  assert.ok(sql.includes('public.is_org_member(organisation_id)'));
+  assert.ok(sql.includes('backfill_workspace_to_normalized'));
+  assert.ok(sql.includes('verify_normalized_parity'));
+  assert.ok(sql.includes('cross_org_fk_violations'));
+});
+
+
+

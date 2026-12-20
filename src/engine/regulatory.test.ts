@@ -18,6 +18,7 @@ import {
   evaluateDeviceRegulatoryCompliance,
 } from './equipmentCompliance';
 import {
+  analyzeBaggageMeasurements,
   analyzePassengerMeasurements,
   assessSamplingProbabilityDisclosure,
   buildClusterAssessment,
@@ -33,9 +34,15 @@ import {
 } from './statistics';
 import { evaluateSurveyDataQuality } from './dataQuality';
 import { buildSurveyReportBundle } from './reporting';
-import { evaluateSurveyMeasurementEligibilities } from './selectors';
+import { evaluateSurveyMeasurementEligibilities, PerSurveyCalculationCache } from './selectors';
+import { parseMeasurementCsvChunked, type CsvTargetField } from './csv';
 import { evaluateStationSamplingSelection } from '../station/samplingBridge';
-import { createDemoAppState, DEFAULT_METHODOLOGY_PROFILES } from '../data/seedData';
+import {
+  createDemoAppState,
+  DEFAULT_METHODOLOGY_PROFILES,
+  DEFAULT_REGULATORY_SOURCES,
+} from '../data/seedData';
+import { migrateAppState } from '../store/useAppStore';
 import type {
   BaggageMeasurement,
   CalibrationRecord,
@@ -912,7 +919,7 @@ test('Stage F3: Ratio-weighted all-adult average (80/20, 50/50, custom) with rou
 
   assert.equal(roundStandardPassengerMassKg(84.4), 84);
   assert.equal(roundStandardPassengerMassKg(84.6), 85);
-  assert.equal(roundCheckedBaggageMassKg(19.5), 20);
+  assert.equal(roundCheckedBaggageMassKg(19.5), 19.5);
 });
 
 // =============================================================================
@@ -1096,3 +1103,752 @@ test('Stage F4: Paired adult+infant weighing unit counts as 1 observation and fl
   assert.equal(femaleGm2.n, 1);
   assert.equal(femaleGm2.mean, 78); // never subtracted or invented infant mass
 });
+
+// =============================================================================
+// STAGE F.1.3: Checked-Baggage 0.5-kg Rounding, Fail-Closed Baggage Sufficiency,
+// and Separated Survey Sufficiency vs Standard-Mass Eligibility
+// =============================================================================
+
+test('Stage F.1.3: Checked-baggage nearest-0.5-kg rounding boundaries and validation', () => {
+  const cases: Array<[number, number]> = [
+    [19.0, 19.0],
+    [19.24, 19.0],
+    [19.25, 19.5],
+    [19.49, 19.5],
+    [19.5, 19.5],
+    [19.74, 19.5],
+    [19.75, 20.0],
+    [20.0, 20.0],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(roundCheckedBaggageMassKg(input), expected, `input=${input}`);
+  }
+
+  for (const invalid of [-0.1, -19.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.throws(() => roundCheckedBaggageMassKg(invalid), RangeError);
+  }
+});
+
+test('Stage F.1.3: Fail-closed checked-baggage sufficiency across all 3 survey types', () => {
+  const state = createDemoAppState();
+  const basePax = makeValuesWithMeanAndSampleSd(2000, 82, 14).map((v, i) =>
+    makePax(`P-CB-${i}`, {
+      surveyId: 'srv-bag-gate',
+      passengerCategory: i < 1600 ? 'Male' : 'Female',
+      measuredMassKg: v,
+      originalMassKg: v,
+    })
+  );
+  const plan = makeBasePlan({
+    surveyId: 'srv-bag-gate',
+    seatingCapacity: 180,
+    estimatedMeanKg: 82,
+    estimatedStdDevKg: 14,
+    includeSeparateGenderTargets: false,
+  });
+
+  const oneBag = [makeBag('B-ONE', { surveyId: 'srv-bag-gate', weightKg: 19.25, originalWeightKg: 19.25 })];
+  const bags1999 = makeValuesWithMeanAndSampleSd(1999, 19.3, 3).map((w, i) =>
+    makeBag(`B-1999-${i}`, { surveyId: 'srv-bag-gate', weightKg: w, originalWeightKg: w })
+  );
+  const bags2000FailEr = makeValuesWithMeanAndSampleSd(2000, 19.3, 6).map((w, i) =>
+    makeBag(`B-F2000-${i}`, { surveyId: 'srv-bag-gate', weightKg: w, originalWeightKg: w })
+  );
+  const bags2000Pass = makeValuesWithMeanAndSampleSd(2000, 19.3, 3).map((w, i) =>
+    makeBag(`B-P2000-${i}`, { surveyId: 'srv-bag-gate', weightKg: w, originalWeightKg: w })
+  );
+  const excludedAndInvalidBags = [
+    makeBag('B-EX-1', { surveyId: 'srv-bag-gate', weightKg: 20, originalWeightKg: 20, isExcluded: true }),
+    makeBag('B-INV-1', { surveyId: 'srv-bag-gate', weightKg: -5, originalWeightKg: -5, isExcluded: false }),
+  ];
+
+  // 1. Passenger Weight Survey: absent optional baggage never blocks passenger sufficiency
+  const paxSurvey = { ...state.surveys[0], id: 'srv-bag-gate', surveyType: 'Passenger Weight Survey' as const };
+  const paxUndef = evaluateSampleSufficiency(paxSurvey, basePax, plan, easaMethodology, undefined, undefined, undefined, undefined);
+  assert.equal(paxUndef.baggageSufficiency.status, 'NOT REQUIRED');
+  assert.equal(paxUndef.baggageSufficiency.blocksRegulatorySufficiency, false);
+  assert.equal(paxUndef.easaAllConditionsMet, true);
+
+  // 2. Checked Baggage Survey: must fail closed on missing/empty/excluded/insufficient/noisy
+  const bagSurvey = { ...state.surveys[0], id: 'srv-bag-gate', surveyType: 'Checked Baggage Survey' as const };
+  const bagUndef = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, undefined);
+  assert.equal(bagUndef.baggageSufficiency.status, 'NOT PROVIDED');
+  assert.equal(bagUndef.baggageSufficiency.blocksRegulatorySufficiency, true);
+  assert.equal(bagUndef.easaAllConditionsMet, false);
+
+  const bagEmpty = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, []);
+  assert.equal(bagEmpty.baggageSufficiency.status, 'INCOMPLETE');
+  assert.equal(bagEmpty.baggageSufficiency.blocksRegulatorySufficiency, true);
+  assert.equal(bagEmpty.easaAllConditionsMet, false);
+
+  const bagExcluded = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, excludedAndInvalidBags);
+  assert.equal(bagExcluded.baggageSufficiency.status, 'INCOMPLETE');
+  assert.equal(bagExcluded.baggageSufficiency.actualPieces, 0);
+  assert.equal(bagExcluded.easaAllConditionsMet, false);
+
+  const bagOne = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, oneBag);
+  assert.equal(bagOne.baggageSufficiency.status, 'NOT MET');
+  assert.equal(bagOne.easaAllConditionsMet, false);
+
+  const bag1999Res = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, bags1999);
+  assert.equal(bag1999Res.baggageSufficiency.status, 'NOT MET');
+  assert.equal(bag1999Res.baggageSufficiency.roundedStandardMassKg, 19.5); // nearest 0.5 kg from 19.3
+  assert.equal(bag1999Res.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg, null);
+  assert.equal(bag1999Res.easaAllConditionsMet, false);
+
+  const bag2000FailRes = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, bags2000FailEr);
+  assert.equal(bag2000FailRes.baggageSufficiency.status, 'NOT MET');
+  assert.equal(bag2000FailRes.baggageSufficiency.minimumMet, true);
+  assert.equal(bag2000FailRes.baggageSufficiency.accuracyTargetMet, false);
+  assert.equal(bag2000FailRes.easaAllConditionsMet, false);
+
+  const bag2000PassRes = evaluateSampleSufficiency(bagSurvey, [], plan, easaMethodology, undefined, undefined, undefined, bags2000Pass);
+  assert.equal(bag2000PassRes.baggageSufficiency.status, 'MET');
+  assert.equal(bag2000PassRes.baggageSufficiency.overallMet, true);
+  assert.equal(bag2000PassRes.easaAllConditionsMet, true);
+  assert.equal(bag2000PassRes.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg, 19.5);
+
+  // 3. Combined Passenger and Baggage Survey: BOTH passenger and baggage must pass
+  const combSurvey = { ...state.surveys[0], id: 'srv-bag-gate', surveyType: 'Combined Passenger and Baggage Survey' as const };
+  const combUndef = evaluateSampleSufficiency(combSurvey, basePax, plan, easaMethodology, undefined, undefined, undefined, undefined);
+  assert.equal(combUndef.baggageSufficiency.status, 'NOT PROVIDED');
+  assert.equal(combUndef.easaAllConditionsMet, false);
+
+  const combExcl = evaluateSampleSufficiency(combSurvey, basePax, plan, easaMethodology, undefined, undefined, undefined, excludedAndInvalidBags);
+  assert.equal(combExcl.baggageSufficiency.status, 'INCOMPLETE');
+  assert.equal(combExcl.easaAllConditionsMet, false);
+
+  const comb1999 = evaluateSampleSufficiency(combSurvey, basePax, plan, easaMethodology, undefined, undefined, undefined, bags1999);
+  assert.equal(comb1999.baggageSufficiency.status, 'NOT MET');
+  assert.equal(comb1999.easaAllConditionsMet, false);
+
+  const combFailEr = evaluateSampleSufficiency(combSurvey, basePax, plan, easaMethodology, undefined, undefined, undefined, bags2000FailEr);
+  assert.equal(combFailEr.baggageSufficiency.status, 'NOT MET');
+  assert.equal(combFailEr.easaAllConditionsMet, false);
+
+  const combPass = evaluateSampleSufficiency(combSurvey, basePax, plan, easaMethodology, undefined, undefined, undefined, bags2000Pass);
+  assert.equal(combPass.baggageSufficiency.status, 'MET');
+  assert.equal(combPass.statisticalSufficiency.status, 'Met');
+  assert.equal(combPass.easaAllConditionsMet, true);
+});
+
+test('Stage F.1.3: Separates All-Adult statistical sufficiency from ratio-weighted standard-mass eligibility', () => {
+  const state = createDemoAppState();
+  const survey = {
+    ...state.surveys[0],
+    id: 'srv-sep-gate',
+    seatingCapacity: 180,
+    categoryConfig: { ...state.surveys[0].categoryConfig, requireGenderCollection: false },
+  };
+  const plan = makeBasePlan({
+    surveyId: 'srv-sep-gate',
+    seatingCapacity: 180,
+    estimatedMeanKg: 84,
+    estimatedStdDevKg: 12,
+    includeSeparateGenderTargets: false,
+  });
+
+  // 1,960 tight males + 40 noisy females -> All-Adult n=2000 (er <= 1%) PASSES, but Female GM2 er > 2%
+  const males = makeValuesWithMeanAndSampleSd(1960, 85, 11).map((v, i) =>
+    makePax(`SEP-M-${i}`, { surveyId: 'srv-sep-gate', passengerCategory: 'Male', measuredMassKg: v, originalMassKg: v })
+  );
+  const females = makeValuesWithMeanAndSampleSd(40, 72, 16).map((v, i) =>
+    makePax(`SEP-F-${i}`, { surveyId: 'srv-sep-gate', passengerCategory: 'Female', measuredMassKg: v, originalMassKg: v })
+  );
+
+  const report = evaluateSampleSufficiency(survey, [...males, ...females], plan, easaMethodology);
+  assert.equal(report.statisticalSufficiency.allAdultStatMet, true);
+  assert.equal(report.statisticalSufficiency.status, 'Met');
+  assert.equal(report.standardMassEligibility.ratioWeightedAllAdultMean.eligibilityStatus, 'Provisional');
+  assert.equal(report.standardMassEligibility.ratioWeightedAllAdultMean.proposedStandardMassKg, null);
+  assert.ok(
+    report.standardMassEligibility.ratioWeightedAllAdultMean.missingConditions.some((msg) =>
+      msg.includes('Female')
+    )
+  );
+  assert.equal(report.standardMassEligibility.authorityApprovalAutomated, false);
+
+  // Unrelated descriptive analysis must NOT automatically fail for missing gender targets
+  const descPlan = makeBasePlan({
+    surveyId: 'srv-sep-gate',
+    calculationMode: 'descriptive_general',
+    includeSeparateGenderTargets: true,
+    seatingCapacity: 180,
+    estimatedMeanKg: 84,
+    estimatedStdDevKg: 12,
+  });
+  const descReport = evaluateSampleSufficiency(
+    survey,
+    [...males, ...females],
+    descPlan,
+    easaMethodology
+  );
+  assert.equal(descReport.statisticalSufficiency.maleStatMet, null);
+  assert.equal(descReport.statisticalSufficiency.femaleStatMet, null);
+  assert.equal(descReport.statisticalSufficiency.status, 'Met');
+  assert.equal(descReport.standardMassEligibility.anyRevisedMassEligible, false);
+});
+
+test('Stage F.1.4: Flight-instance clustering differentiates dates, routes, directions, tracks missing IDs separately, and covers baggage', () => {
+  // Same flightNumber DW101 on 2 dates, 2 routes, 2 directions = 4 distinct flight instances; plus 2 identical instance rows
+  const paxRows: PassengerMeasurement[] = [
+    makePax('C1', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-FRA', direction: 'Outbound' }),
+    makePax('C2', { date: '2026-11-02', flightNumber: 'DW101', routeCode: 'MUC-FRA', direction: 'Outbound' }),
+    makePax('C3', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-LHR', direction: 'Outbound' }),
+    makePax('C4', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-FRA', direction: 'Inbound' }),
+    makePax('C5', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-FRA', direction: 'Outbound' }),
+  ];
+  const cluster = analyzePassengerMeasurements(paxRows, 95, 5);
+  assert.equal(cluster.confidenceInterval.flightClusterCount, 4);
+  assert.equal(cluster.confidenceInterval.clusterAssessment?.distinctFlightCount, 4);
+  assert.equal(cluster.confidenceInterval.clusterAssessment?.clusterAdjustedComputed, false);
+  assert.equal(cluster.confidenceInterval.clusterAssessment?.missingFlightIdentifierCount, 0);
+  assert.ok(cluster.confidenceInterval.clusterAssessment?.maxFlightInstanceId?.includes('2026-11-01::DW101::MUC-FRA::Outbound'));
+
+  // Missing flight IDs must NEVER collapse into one artificially shared flight
+  const missingIdRows: PassengerMeasurement[] = Array.from({ length: 5 }, (_, i) =>
+    makePax(`NOFLT-${i}`, { flightNumber: '', date: '2026-11-03', routeCode: 'MUC-FRA', direction: 'Outbound' })
+  );
+  const missingCluster = buildClusterAssessment(missingIdRows);
+  assert.equal(missingCluster.distinctFlightCount, 0);
+  assert.equal(missingCluster.missingFlightIdentifierCount, 5);
+  assert.equal(missingCluster.concentrationLevel, 'None');
+  assert.ok(missingCluster.limitations.some((l) => l.includes('NOT merged')));
+
+  // High concentration flight check using real observation rows
+  const highConcRows: PassengerMeasurement[] = [
+    ...Array.from({ length: 20 }, (_, i) =>
+      makePax(`HC-A-${i}`, { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-FRA', direction: 'Outbound' })
+    ),
+    ...Array.from({ length: 15 }, (_, i) =>
+      makePax(`HC-B-${i}`, { date: `2026-11-${String(i + 2).padStart(2, '0')}`, flightNumber: 'DW101', routeCode: 'MUC-FRA', direction: 'Outbound' })
+    ),
+  ];
+  const hcStats = analyzePassengerMeasurements(highConcRows, 95, 5);
+  assert.equal(hcStats.confidenceInterval.clusterAssessment?.distinctFlightCount, 16);
+  assert.equal(hcStats.confidenceInterval.clusterAssessment?.concentrationLevel, 'High');
+  assert.ok((hcStats.confidenceInterval.clusterAssessment?.maxFlightSharePct ?? 0) > 50);
+
+  // Checked baggage clustering: multiple bags on same flight vs separate flights by date/route/direction
+  const bagRows: BaggageMeasurement[] = [
+    makeBag('B-CL-1', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-FRA', locationType: 'Departure', weightKg: 18 }),
+    makeBag('B-CL-2', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-FRA', locationType: 'Departure', weightKg: 19 }),
+    makeBag('B-CL-3', { date: '2026-11-02', flightNumber: 'DW101', routeCode: 'MUC-FRA', locationType: 'Departure', weightKg: 20 }),
+    makeBag('B-CL-4', { date: '2026-11-01', flightNumber: 'DW101', routeCode: 'MUC-LHR', locationType: 'Arrival', weightKg: 21 }),
+  ];
+  const bagStats = analyzeBaggageMeasurements(bagRows, 95, 3);
+  assert.equal(bagStats.confidenceInterval.flightClusterCount, 3);
+  assert.equal(bagStats.confidenceInterval.clusterAssessment?.distinctFlightCount, 3);
+  assert.equal(bagStats.confidenceInterval.clusterAssessment?.maxFlightSharePct, 50);
+});
+
+test('Stage F.1.4: Alternative M/F ratio rejects sampled weighings, duplicates, mismatches, incomplete manifests, unreviewed imports, and pre-rounded p84', () => {
+  // 1. Sampled passenger weighings passed via options.flightObservations across 105 flights MUST NOT verify GM3
+  const sampledPax: PassengerMeasurement[] = Array.from({ length: 210 }, (_, i) =>
+    makePax(`SAMP-${i}`, {
+      date: `2026-${String(Math.floor(i / 56) + 1).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`,
+      flightNumber: `DW${200 + Math.floor(i / 2)}`,
+      passengerCategory: i % 5 === 0 ? 'Female' : 'Male',
+    })
+  );
+  const fromSampledOnly = evaluateAllAdultRatioAssessment(
+    { mode: 'alternative_custom', customMaleSharePct: 82, customFemaleSharePct: 18, evidenceSourceRef: 'SAMP-DIAG' },
+    105,
+    168,
+    42,
+    { flightObservations: sampledPax }
+  );
+  assert.equal(fromSampledOnly.evidenceSourceType, 'sampled_survey_observations');
+  assert.equal(fromSampledOnly.evidenceVerified, false);
+  assert.equal(fromSampledOnly.eligibleForAllAdultUse, false);
+
+  const makeCompleteManifest = (count: number): FlightRatioEvidenceRow[] =>
+    Array.from({ length: count }, (_, i) => ({
+      flightInstanceId: `2026-${String(Math.floor(i / 28) + 1).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}::DW300::MUC-FRA::Outbound`,
+      flightDate: `2026-${String(Math.floor(i / 28) + 1).padStart(2, '0')}-${String((i % 28) + 1).padStart(2, '0')}`,
+      flightNumber: 'DW300',
+      routeCode: 'MUC-FRA',
+      direction: 'Outbound',
+      adultMaleCount: i < 84 ? 70 : 73,
+      adultFemaleCount: i < 84 ? 30 : 27,
+      totalAdultCount: 100,
+      sourceRef: 'DCS-MANIFEST-2026',
+      checksumSha256: 'a'.repeat(64),
+      completenessStatus: 'Complete',
+      reviewerValidated: true,
+    }));
+
+  // 2. Duplicate flightInstanceId fails integrity
+  const dupManifest = makeCompleteManifest(100);
+  dupManifest[99] = { ...dupManifest[0] };
+  const assessDup = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'complete_flight_manifest',
+      customMaleSharePct: 75,
+      importedFlightRecords: dupManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: true,
+    },
+    100,
+    75,
+    25
+  );
+  assert.equal(assessDup.evidenceVerified, false);
+  assert.equal(assessDup.eligibleForAllAdultUse, false);
+  assert.equal(assessDup.duplicateFlightInstanceIds?.length, 1);
+
+  // 3. Population mismatch (male + female !== totalAdultCount) fails closed
+  const mismatchManifest = makeCompleteManifest(100);
+  mismatchManifest[10] = { ...mismatchManifest[10], totalAdultCount: 105 };
+  const assessMismatch = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'complete_flight_manifest',
+      customMaleSharePct: 75,
+      importedFlightRecords: mismatchManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: true,
+    },
+    100,
+    75,
+    25
+  );
+  assert.equal(assessMismatch.evidenceVerified, false);
+  assert.equal(assessMismatch.populationMismatchCount, 1);
+
+  // 4. Incomplete status & missing identifier fail closed
+  const incompleteManifest = makeCompleteManifest(100);
+  incompleteManifest[0] = { ...incompleteManifest[0], completenessStatus: 'Incomplete' };
+  const assessIncomplete = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'complete_flight_manifest',
+      customMaleSharePct: 75,
+      importedFlightRecords: incompleteManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: true,
+    },
+    100,
+    75,
+    25
+  );
+  assert.equal(assessIncomplete.evidenceVerified, false);
+  assert.equal(assessIncomplete.incompleteFlightCount, 1);
+
+  // 5. Explicitly unreviewed manifest & non-manifest evidenceType both fail closed
+  const validManifest = makeCompleteManifest(100);
+  const assessUnreviewed = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'complete_flight_manifest',
+      customMaleSharePct: 75,
+      importedFlightRecords: validManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: false,
+    },
+    100,
+    75,
+    25
+  );
+  assert.equal(assessUnreviewed.reviewerValidated, false);
+  assert.equal(assessUnreviewed.reviewerApprovalStatus, 'Pending Reviewer Validation');
+  assert.equal(assessUnreviewed.eligibleForAllAdultUse, false);
+
+  const assessSampledTag = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'sampled_survey_observations',
+      customMaleSharePct: 75,
+      importedFlightRecords: validManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: true,
+    },
+    100,
+    75,
+    25
+  );
+  assert.equal(assessSampledTag.evidenceVerified, false);
+  assert.equal(assessSampledTag.eligibleForAllAdultUse, false);
+
+  // 6. Unrounded p84 precision check: exact p84 from validManifest > 72.4, below 72.999 -> check exact boundary!
+  const derived = computeAlternativeRatioFromFlights(validManifest);
+  assert.ok(derived.distribution !== null);
+  const exactP84 = derived.distribution.p84MalePct;
+  const slightlyBelowP84 = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'complete_flight_manifest',
+      customMaleSharePct: exactP84 - 0.05,
+      importedFlightRecords: validManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: true,
+    },
+    100,
+    70,
+    30
+  );
+  assert.equal(slightlyBelowP84.evidenceVerified, true);
+  assert.equal(slightlyBelowP84.conservative84RequirementMet, false);
+  assert.equal(slightlyBelowP84.eligibleForAllAdultUse, false);
+
+  const exactAtP84 = evaluateAllAdultRatioAssessment(
+    {
+      mode: 'alternative_custom',
+      evidenceType: 'complete_flight_manifest',
+      customMaleSharePct: exactP84,
+      importedFlightRecords: validManifest,
+      evidenceSourceRef: 'DCS-MANIFEST-2026',
+      reviewerValidated: true,
+    },
+    100,
+    70,
+    30
+  );
+  assert.equal(exactAtP84.evidenceVerified, true);
+  assert.equal(exactAtP84.reviewerValidated, true);
+  assert.equal(exactAtP84.conservative84RequirementMet, true);
+  assert.equal(exactAtP84.eligibleForAllAdultUse, true);
+  assert.ok(exactAtP84.operatorAuthorityApprovalStatus?.includes('Pending'));
+});
+
+test('Stage F.1.5: Aircraft category applicability gates revised standard masses while descriptive statistics continue', () => {
+  const unknownDefault = evaluateAircraftSeatApplicability(19);
+  assert.equal(unknownDefault.aircraftCategory, 'unknown');
+  assert.equal(unknownDefault.applicable, false);
+  assert.equal(unknownDefault.applicableRuleSet, 'requires_source_validation');
+  assert.equal(unknownDefault.verificationStatus, 'UNVERIFIED / REQUIRES SOURCE VALIDATION');
+  assert.equal(unknownDefault.smallAeroplaneIncrementKg, 0);
+  assert.equal(unknownDefault.passengerSampleFloor, null);
+
+  const heli = evaluateAircraftSeatApplicability(15, 'helicopter');
+  assert.equal(heli.applicable, false);
+  assert.equal(heli.applicableRuleSet, 'requires_source_validation');
+  assert.equal(heli.verificationStatus, 'UNVERIFIED / REQUIRES SOURCE VALIDATION');
+  assert.equal(heli.separateMaleFemaleRevisedAllowed, false);
+  assert.equal(heli.allAdultRevisedAllowed, false);
+
+  const other = evaluateAircraftSeatApplicability(50, 'other');
+  assert.equal(other.applicable, false);
+  assert.equal(other.applicableRuleSet, 'requires_source_validation');
+
+  const demo = createDemoAppState();
+  const baseSurvey = {
+    ...demo.surveys[0],
+    id: 'srv-f15-gate',
+    seatingCapacity: 293,
+    categoryConfig: {
+      ...demo.surveys[0].categoryConfig,
+      includeAllAdult: true,
+      includeMale: true,
+      includeFemale: true,
+      requireGenderCollection: false,
+    },
+  };
+  const plan = {
+    ...demo.samplingPlans['srv-muc-bkk'],
+    surveyId: 'srv-f15-gate',
+    seatingCapacity: 293,
+    expectedPassengerCount: 293,
+    includeSeparateGenderTargets: false,
+  };
+  // Create 2,100 eligible adult measurements spanning multiple flights
+  const paxRows: PassengerMeasurement[] = Array.from({ length: 2100 }, (_, i) =>
+    makePax(`PM-F15-${i}`, {
+      surveyId: 'srv-f15-gate',
+      date: `2026-10-${String((i % 20) + 1).padStart(2, '0')}`,
+      flightNumber: `DW${100 + (i % 6)}`,
+      originAirport: 'MUC',
+      destinationAirport: 'BKK',
+      routeCode: 'MUC-BKK',
+      deviceId: 'DW-SC-01',
+      passengerCategory: i % 2 === 0 ? 'Male' : 'Female',
+      measuredMassKg: i % 2 === 0 ? 84 : 68,
+      originalMassKg: i % 2 === 0 ? 84 : 68,
+    })
+  );
+  const eligMap = evaluateSurveyMeasurementEligibilities(paxRows, {
+    survey: { ...baseSurvey, aircraftCategory: 'helicopter' },
+    devices: demo.devices,
+    thresholds: defaultThresholds,
+  });
+
+  // Helicopter survey with 2,100 adults: descriptive mean exists, revised masses MUST be blocked
+  const heliSuff = evaluateSampleSufficiency(
+    { ...baseSurvey, aircraftCategory: 'helicopter' },
+    paxRows,
+    plan,
+    easaMethodology,
+    eligMap
+  );
+  assert.equal(heliSuff.aircraftApplicability.applicable, false);
+  assert.equal(heliSuff.aircraftApplicability.verificationStatus, 'UNVERIFIED / REQUIRES SOURCE VALIDATION');
+  assert.equal(heliSuff.easaAllConditionsMet, false);
+  assert.equal(heliSuff.standardMassEligibility.anyRevisedMassEligible, false);
+  assert.equal(heliSuff.standardMassEligibility.allAdultMean.proposedStandardMassKg, null);
+  assert.equal(heliSuff.standardMassEligibility.maleMean.proposedStandardMassKg, null);
+  assert.equal(heliSuff.standardMassEligibility.femaleMean.proposedStandardMassKg, null);
+  assert.ok(heliSuff.standardMassEligibility.allAdultMean.unroundedMeanKg !== null);
+  assert.ok(
+    heliSuff.standardMassEligibility.allAdultMean.missingConditions.some((m) =>
+      m.includes('UNVERIFIED / REQUIRES SOURCE VALIDATION')
+    )
+  );
+
+  // Unknown aircraftCategory survey: also blocked
+  const unknownSuff = evaluateSampleSufficiency(
+    { ...baseSurvey, aircraftCategory: 'unknown' },
+    paxRows,
+    plan,
+    easaMethodology,
+    eligMap
+  );
+  assert.equal(unknownSuff.aircraftApplicability.applicableRuleSet, 'requires_source_validation');
+  assert.equal(unknownSuff.easaAllConditionsMet, false);
+  assert.equal(unknownSuff.standardMassEligibility.anyRevisedMassEligible, false);
+
+  // Confirmed aeroplane survey on exact same data: applicable & eligible
+  const aeroSuff = evaluateSampleSufficiency(
+    { ...baseSurvey, aircraftCategory: 'aeroplane' },
+    paxRows,
+    plan,
+    easaMethodology,
+    eligMap
+  );
+  assert.equal(aeroSuff.aircraftApplicability.applicable, true);
+  assert.equal(aeroSuff.aircraftApplicability.verificationStatus, 'VERIFIED');
+  assert.equal(aeroSuff.easaAllConditionsMet, true);
+  assert.equal(aeroSuff.standardMassEligibility.allAdultMean.isEligibleForProposal, true);
+  assert.equal(aeroSuff.standardMassEligibility.allAdultMean.proposedStandardMassKg, 76);
+});
+
+test('Stage F.1.5: Legacy state migration defaults missing aircraftCategory to unknown without trusting aircraftType string', () => {
+  const baseDemo = createDemoAppState();
+  const legacySurveyWithoutCategory = { ...baseDemo.surveys[0] };
+  delete (legacySurveyWithoutCategory as { aircraftCategory?: unknown }).aircraftCategory;
+  delete (legacySurveyWithoutCategory as { aircraftCategoryConfirmed?: unknown }).aircraftCategoryConfirmed;
+
+  const legacyHelicopterExplicit = {
+    ...baseDemo.surveys[1],
+    aircraftType: 'H145',
+    aircraftCategory: 'helicopter' as const,
+  };
+
+  const migrated = migrateAppState({
+    ...baseDemo,
+    schemaVersion: 1,
+    surveys: [legacySurveyWithoutCategory, legacyHelicopterExplicit],
+  });
+
+  // Even though legacySurveyWithoutCategory had aircraftType='A350-900', migration MUST NOT guess 'aeroplane'
+  assert.equal(migrated.surveys[0].aircraftCategory, 'unknown');
+  assert.equal(migrated.surveys[0].aircraftCategoryConfirmed, false);
+  // Explicit helicopter category is preserved cleanly
+  assert.equal(migrated.surveys[1].aircraftCategory, 'helicopter');
+  assert.ok(
+    migrated.auditEvents.some(
+      (ev) => ev.actionType === 'Schema Migrated' && ev.summary.includes('unknown')
+    )
+  );
+});
+
+test('Stage F.1.6: PerSurveyCalculationCache invalidates only the modified survey while keeping other surveys cached', () => {
+  const cache = new PerSurveyCalculationCache<{ total: number }>();
+  let computeCountA = 0;
+  let computeCountB = 0;
+
+  const resA1 = cache.getOrCompute(
+    {
+      surveyId: 'srv-a',
+      datasetRevision: 'REV-A-1',
+      methodologyVersion: '1.1',
+      samplingPlanVersion: '1',
+    },
+    () => {
+      computeCountA += 1;
+      return { total: 100 };
+    }
+  );
+  const resB1 = cache.getOrCompute(
+    {
+      surveyId: 'srv-b',
+      datasetRevision: 'REV-B-1',
+      methodologyVersion: '1.1',
+      samplingPlanVersion: '1',
+    },
+    () => {
+      computeCountB += 1;
+      return { total: 200 };
+    }
+  );
+  assert.equal(resA1.cacheHit, false);
+  assert.equal(resB1.cacheHit, false);
+
+  // Survey A revision changes -> only Survey A recomputes; Survey B hits cache
+  const resA2 = cache.getOrCompute(
+    {
+      surveyId: 'srv-a',
+      datasetRevision: 'REV-A-2',
+      methodologyVersion: '1.1',
+      samplingPlanVersion: '1',
+    },
+    () => {
+      computeCountA += 1;
+      return { total: 105 };
+    }
+  );
+  const resB2 = cache.getOrCompute(
+    {
+      surveyId: 'srv-b',
+      datasetRevision: 'REV-B-1',
+      methodologyVersion: '1.1',
+      samplingPlanVersion: '1',
+    },
+    () => {
+      computeCountB += 1;
+      return { total: 999 };
+    }
+  );
+  assert.equal(resA2.cacheHit, false);
+  assert.equal(resA2.value.total, 105);
+  assert.equal(resB2.cacheHit, true);
+  assert.equal(resB2.value.total, 200);
+  assert.equal(computeCountA, 2);
+  assert.equal(computeCountB, 1);
+
+  cache.invalidateSurvey('srv-a');
+  const resB3 = cache.getOrCompute(
+    {
+      surveyId: 'srv-b',
+      datasetRevision: 'REV-B-1',
+      methodologyVersion: '1.1',
+      samplingPlanVersion: '1',
+    },
+    () => {
+      computeCountB += 1;
+      return { total: 999 };
+    }
+  );
+  assert.equal(resB3.cacheHit, true);
+  assert.equal(computeCountB, 1);
+});
+
+test('Stage F.1.6: parseMeasurementCsvChunked emits progress across chunks, detects cross-chunk duplicates, and quarantines invalid rows', async () => {
+  const mapping: Record<number, CsvTargetField> = {
+    0: 'id',
+    1: 'date',
+    2: 'flightNumber',
+    3: 'originAirport',
+    4: 'destinationAirport',
+    5: 'passengerCategory',
+    6: 'measuredMassKg',
+    7: 'unit',
+    8: 'deviceId',
+  };
+
+  // 120 rows split into chunks of 40 -> 3 progress events
+  // Row 50 duplicates Row 5 (cross-chunk duplicate!), Row 85 has bad mass (-10), Row 95 has bad airport code
+  const rows: string[][] = Array.from({ length: 120 }, (_, i) => [
+    `CSV-ROW-${String(i).padStart(4, '0')}`,
+    '2026-11-12',
+    'DW777',
+    'MUC',
+    'BKK',
+    i % 2 === 0 ? 'Male' : 'Female',
+    '78.4',
+    'kg',
+    'DW-SC-01',
+  ]);
+  rows[50][0] = rows[5][0]; // cross-chunk duplicate ID
+  rows[85][6] = '-10'; // invalid negative mass
+  rows[95][3] = 'XX'; // invalid 2-letter IATA code
+
+  const progressUpdates: number[] = [];
+  const summary = await parseMeasurementCsvChunked({
+    rows,
+    mapping,
+    surveyId: 'srv-csv',
+    existingIds: new Set(['EXISTING-1']),
+    defaultAircraftType: 'A350-900',
+    registeredDeviceIds: new Set(['DW-SC-01']),
+    chunkSize: 40,
+    onProgress: (p) => progressUpdates.push(p.processed),
+  });
+
+  assert.deepEqual(progressUpdates, [40, 80, 120]);
+  assert.equal(summary.validatedRows.length, 120);
+  assert.equal(summary.duplicateCount, 1);
+  assert.equal(summary.quarantinedRows.length, 3);
+  assert.equal(summary.validRows.length, 117);
+});
+
+test('Stage F.1.6: DEFAULT_REGULATORY_SOURCES records EASA Rev 24 and EU 2026/2758 without altering existing survey methodologySnapshots', () => {
+  assert.ok(DEFAULT_REGULATORY_SOURCES.some((s) => s.version.includes('Revision 24')));
+  assert.ok(DEFAULT_REGULATORY_SOURCES.some((s) => s.reference.includes('2026/2758')));
+
+  const demo = createDemoAppState();
+  const originalSnapshotVersion = demo.surveys[0].methodologySnapshot?.version;
+  assert.ok(originalSnapshotVersion);
+  const legacyNoSources = {
+    ...demo,
+    schemaVersion: 1,
+    settings: { ...demo.settings },
+  };
+  delete (legacyNoSources.settings as { regulatorySources?: unknown }).regulatorySources;
+
+  const migrated = migrateAppState(legacyNoSources);
+  assert.ok(
+    Array.isArray(migrated.settings.regulatorySources) &&
+      migrated.settings.regulatorySources.length >= 2
+  );
+  assert.equal(migrated.surveys[0].methodologySnapshot?.version, originalSnapshotVersion);
+});
+
+test('Stage F.1.6: Synthetic 2k / 10k / 50k dataset scale benchmark proves 10k <= 12 MB interim cap and 50k requires normalised tables', () => {
+  const demo = createDemoAppState();
+  const survey = demo.surveys[0];
+  const plan = demo.samplingPlans[survey.id];
+
+  const runScale = (count: number) => {
+    const pax: PassengerMeasurement[] = Array.from({ length: count }, (_, i) =>
+      makePax(`BM-${count}-${i}`, {
+        surveyId: survey.id,
+        date: `2026-10-${String((i % 28) + 1).padStart(2, '0')}`,
+        flightNumber: `DW${100 + (i % 40)}`,
+        routeCode: survey.routes[0]?.routeCode || 'MUC-BKK',
+        deviceId: 'DW-SC-01',
+        passengerCategory: i % 3 === 0 ? 'Female' : 'Male',
+        measuredMassKg: 72 + (i % 24),
+        originalMassKg: 72 + (i % 24),
+      })
+    );
+    const t0 = performance.now();
+    const eligMap = evaluateSurveyMeasurementEligibilities(pax, {
+      survey,
+      devices: demo.devices,
+      calibrationRecords: demo.calibrationRecords,
+      thresholds: defaultThresholds,
+    });
+    const suff = evaluateSampleSufficiency(survey, pax, plan, easaMethodology, eligMap);
+    const computeMs = performance.now() - t0;
+    const serializedBytes = Buffer.byteLength(
+      JSON.stringify({ surveys: [survey], passengerMeasurements: pax }),
+      'utf8'
+    );
+    return { computeMs, serializedBytes, actualAdults: suff.actualValidSample };
+  };
+
+  const b2k = runScale(2000);
+  const b10k = runScale(10_000);
+  const b50k = runScale(50_000);
+
+  assert.equal(b2k.actualAdults, 2000);
+  assert.equal(b10k.actualAdults, 10_000);
+  assert.equal(b50k.actualAdults, 50_000);
+  assert.ok(b10k.serializedBytes < 12 * 1024 * 1024, `10k payload (${b10k.serializedBytes} B) should fit under 12 MB interim cap`);
+  assert.ok(b50k.serializedBytes > 12 * 1024 * 1024, `50k payload (${b50k.serializedBytes} B) must exceed 12 MB cap and require normalised tables`);
+  assert.ok(b10k.computeMs < 5000, `10k compute took ${b10k.computeMs.toFixed(1)} ms`);
+});
+
+
+

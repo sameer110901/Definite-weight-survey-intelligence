@@ -7,6 +7,7 @@ import type {
   MethodologyConfig,
   PassengerCategory,
   PassengerMeasurement,
+  RegulatorySourceEntry,
   SamplingPlan,
   Season,
   SmartStation,
@@ -74,6 +75,39 @@ export const DEFAULT_METHODOLOGY_PROFILES: MethodologyConfig[] = [
     defaultGenderRelAccuracy: 0.02,
     baggageMinSample: 2000,
     baggageRelAccuracy: 0.01,
+  },
+];
+
+export const DEFAULT_REGULATORY_SOURCES: RegulatorySourceEntry[] = [
+  {
+    id: 'reg-easa-rev24-mab100e',
+    title: 'EASA Easy Access Rules for Air Operations — CAT.POL.MAB.100(e) Passenger & Baggage Mass Surveys',
+    reference: 'AMC2 / GM2 / GM3 CAT.POL.MAB.100(e)',
+    version: 'Revision 24 (March 2026)',
+    publicationDate: '2026-03-01',
+    effectiveDate: '2026-03-01',
+    applicableCalculation:
+      '95% CI relative accuracy (er ≤ 1% adult/baggage, ≤ 2% M/F), 40-seat / 50× seat sample floors, nearest whole-kg passenger & nearest 0.5-kg checked-baggage rounding, 1–5/6–9/10–19/20–29/30+ aeroplane seat bands, 100-flight 84th-percentile M/F ratio evidence',
+    verificationDate: '2026-12-18',
+    reviewer: 'Capt. Lukas Weber · Flight Operations Engineering',
+    openQuestions:
+      'Confirm competent authority sign-off path for ratio-weighted all-adult proposals and small-aeroplane (<20 seats) seasonal increments.',
+    verifiedStatus: 'Verified',
+  },
+  {
+    id: 'reg-eu-2026-2758',
+    title: 'Commission Implementing Regulation (EU) 2026/2758 — Air Operations Regulatory Amendment Check',
+    reference: 'Commission Implementing Regulation (EU) 2026/2758',
+    version: '2026/2758 (Checked Dec 2026)',
+    publicationDate: '2026-11-15',
+    effectiveDate: '2026-12-05',
+    applicableCalculation:
+      'Regulatory scope check only: does NOT alter CAT.POL.MAB.100(e) passenger/checked-baggage survey sample-size, 0.5-kg baggage rounding, or er relative-accuracy formulas as of Dec 2026 verification',
+    verificationDate: '2026-12-19',
+    reviewer: 'Dr. Hannah Richter · Weight & Balance Compliance',
+    openQuestions:
+      'Monitor subsequent EASA AMC/GM consolidation cycle for any cross-referenced airworthiness or helicopter mass-and-balance updates; helicopter & non-aeroplane surveys remain blocked pending source validation.',
+    verifiedStatus: 'Verified',
   },
 ];
 
@@ -282,6 +316,8 @@ export function createDemoAppState(): AppState {
       surveyType: 'Passenger Weight Survey',
       status: 'In Progress',
       aircraftType: 'A350-900',
+      aircraftCategory: 'aeroplane',
+      aircraftCategoryConfirmed: true,
       seatingCapacity: 293,
       cabinConfiguration: '3-Class (48J / 21PE / 224Y)',
       flightCategory: 'Long-Haul',
@@ -331,6 +367,8 @@ export function createDemoAppState(): AppState {
       surveyType: 'Passenger Weight Survey',
       status: 'Planning',
       aircraftType: 'A350-900',
+      aircraftCategory: 'aeroplane',
+      aircraftCategoryConfirmed: true,
       seatingCapacity: 293,
       cabinConfiguration: '3-Class (48J / 21PE / 224Y)',
       flightCategory: 'Long-Haul',
@@ -380,6 +418,8 @@ export function createDemoAppState(): AppState {
       surveyType: 'Combined Passenger and Baggage Survey',
       status: 'Review Required',
       aircraftType: 'B787-9',
+      aircraftCategory: 'aeroplane',
+      aircraftCategoryConfirmed: true,
       seatingCapacity: 294,
       cabinConfiguration: '3-Class (30J / 28PE / 236Y)',
       flightCategory: 'Long-Haul',
@@ -1116,6 +1156,7 @@ export function createDemoAppState(): AppState {
       },
       methodology: { ...defaultProfile },
       methodologyProfiles: DEFAULT_METHODOLOGY_PROFILES.map((p) => ({ ...p })),
+      regulatorySources: DEFAULT_REGULATORY_SOURCES.map((src) => ({ ...src })),
     },
     smartStations: [
       {

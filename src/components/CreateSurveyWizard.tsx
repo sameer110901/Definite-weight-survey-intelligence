@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AlertTriangle, CheckCircle2, Plus, Trash2, X } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import type {
+  AircraftCategory,
   Direction,
   MeasurementDevice,
   MeasurementMethodType,
@@ -57,6 +58,11 @@ export const CreateSurveyWizard: React.FC<CreateSurveyWizardProps> = ({
 
   // Step 2
   const [aircraftType, setAircraftType] = useState(editingSurvey?.aircraftType || 'A350-900');
+  const [aircraftCategory, setAircraftCategory] = useState<AircraftCategory>(
+    editingSurvey
+      ? editingSurvey.aircraftCategory || 'unknown'
+      : 'aeroplane'
+  );
   const [seatingCapacity, setSeatingCapacity] = useState(editingSurvey?.seatingCapacity || 293);
   const [cabinConfiguration, setCabinConfiguration] = useState(
     editingSurvey?.cabinConfiguration || '3-Class (48J / 21PE / 224Y)'
@@ -261,6 +267,8 @@ export const CreateSurveyWizard: React.FC<CreateSurveyWizardProps> = ({
       surveyType,
       status: editingSurvey?.status || 'Planning',
       aircraftType: aircraftType.trim(),
+      aircraftCategory,
+      aircraftCategoryConfirmed: aircraftCategory !== 'unknown',
       seatingCapacity: Number(seatingCapacity),
       cabinConfiguration: cabinConfiguration.trim(),
       flightCategory,
@@ -557,6 +565,22 @@ export const CreateSurveyWizard: React.FC<CreateSurveyWizardProps> = ({
                   />
                 </div>
                 <div>
+                  <label htmlFor="wiz-ac-cat" className="mb-1 block text-xs font-medium text-[#172B3A]">
+                    Aircraft Category *
+                  </label>
+                  <select
+                    id="wiz-ac-cat"
+                    value={aircraftCategory}
+                    onChange={(e) => setAircraftCategory(e.target.value as AircraftCategory)}
+                    className="w-full rounded-md border border-[#E2E8F0] bg-white px-3 py-2 text-sm"
+                  >
+                    <option value="aeroplane">Aeroplane (EASA CAT.POL.MAB.100(e))</option>
+                    <option value="helicopter">Helicopter (Requires Source Validation)</option>
+                    <option value="other">Other Aircraft Category (Not Supported)</option>
+                    <option value="unknown">Unknown / Unverified (Requires Confirmation)</option>
+                  </select>
+                </div>
+                <div>
                   <label htmlFor="wiz-fcat" className="mb-1 block text-xs font-medium text-[#172B3A]">
                     Flight Category
                   </label>
@@ -573,6 +597,15 @@ export const CreateSurveyWizard: React.FC<CreateSurveyWizardProps> = ({
                   </select>
                 </div>
               </div>
+
+              {aircraftCategory !== 'aeroplane' && (
+                <div className="rounded-md border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                  <strong>UNVERIFIED / Source Validation Required:</strong>{' '}
+                  {aircraftCategory === 'unknown'
+                    ? 'Confirm the aircraft category before applying aeroplane CAT.POL.MAB.100(e) rules. General descriptive statistics remain available, while aeroplane standard-mass thresholds and revised mass proposals are blocked.'
+                    : `Aircraft category '${aircraftCategory}' does not apply aeroplane CAT.POL.MAB.100(e) thresholds automatically. Descriptive statistics remain available while aircraft-specific standard-mass proposals are blocked until validated against the applicable regulatory source.`}
+                </div>
+              )}
 
               <div>
                 <div className="mb-2 flex items-center justify-between">
@@ -886,9 +919,9 @@ export const CreateSurveyWizard: React.FC<CreateSurveyWizardProps> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-[#64748B]">Aircraft & Season</div>
+                  <div className="text-[11px] text-[#64748B]">Aircraft &amp; Season</div>
                   <div className="text-xs text-[#172B3A]">
-                    {aircraftType} ({seatingCapacity} seats) · {operatingSeason}
+                    {aircraftType} ({aircraftCategory}, {seatingCapacity} seats) · {operatingSeason}
                   </div>
                 </div>
                 <div>

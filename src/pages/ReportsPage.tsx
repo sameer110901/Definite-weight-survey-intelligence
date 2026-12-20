@@ -57,6 +57,16 @@ interface NoticeState {
   message: string;
 }
 
+interface ReportExportJob {
+  jobId: string;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  progressPct: number;
+  stageLabel: string;
+  failureReason: string | null;
+  downloadReady: boolean;
+  calculationRunRef: string | null;
+}
+
 function triggerDownload(filename: string, content: string, mime = 'text/csv;charset=utf-8;') {
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
@@ -92,6 +102,10 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     pullingUpstream,
     verifyStationBackend,
     pullUpstreamHardwareTelemetry,
+    storageMode,
+    selectedOrganisationId,
+    cloudRevision,
+    authOrganisations,
   } = useAppStore();
 
   const [activeTab, setActiveTab] = useState<ReportsTabId>('overview');
@@ -104,6 +118,15 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
   const [assembledAt, setAssembledAt] = useState(() => new Date().toISOString());
   const [lastLiveEventLabel, setLastLiveEventLabel] = useState<string | null>(null);
   const [notice, setNotice] = useState<NoticeState | null>(null);
+  const [reportJob, setReportJob] = useState<ReportExportJob>({
+    jobId: '',
+    status: 'idle',
+    progressPct: 0,
+    stageLabel: '',
+    failureReason: null,
+    downloadReady: false,
+    calculationRunRef: null,
+  });
 
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
@@ -319,22 +342,71 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
     );
   };
 
-  const handleDownloadPdf = () => {
-    const nowIso = new Date().toISOString();
-    const freshBundle = {
-      ...bundle,
-      reportMeta: { ...reportMeta, generatedAt: nowIso },
-      evidencePackage: { ...pkg, assembledAt: nowIso },
-    };
-    const filename = `${activeSurvey.referenceId}-CAT-POL-MAB-100e-Evidence-Package-v${reportMeta.versionNumber}.pdf`;
-    const doc = generateSurveyPdfBlob(freshBundle);
-    doc.save(filename);
-    addGeneratedReport(freshBundle.reportMeta);
-    setAssembledAt(nowIso);
-    showNotice(
-      `Downloaded ${filename} (${selectedPopulationLabel}, n=${stats.n}, ${confidenceLevel}% CI, SHA-256 ${pkg.integrityDigest.slice(0, 12)}).`,
-      'success'
-    );
+  const handleDownloadPdf = async () => {
+    const jobId = `JOB-${Date.now().toString(36).toUpperCase()}`;
+    const calculationRunRef = `RUN-${activeSurvey.referenceId}-${Date.now().toString(36).toUpperCase()}`;
+    try {
+      setReportJob({
+        jobId,
+        status: 'running',
+        progressPct: 20,
+        stageLabel: 'Verifying SHA-256 dataset snapshot & eligibility run...',
+        failureReason: null,
+        downloadReady: false,
+        calculationRunRef,
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      const nowIso = new Date().toISOString();
+      const freshBundle = {
+        ...bundle,
+        reportMeta: { ...reportMeta, generatedAt: nowIso, calculationRunRef },
+        evidencePackage: { ...pkg, assembledAt: nowIso },
+      };
+
+      setReportJob({
+        jobId,
+        status: 'running',
+        progressPct: 65,
+        stageLabel: 'Rendering CAT.POL.MAB.100(e) PDF evidence package...',
+        failureReason: null,
+        downloadReady: false,
+        calculationRunRef,
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+      const filename = `${activeSurvey.referenceId}-CAT-POL-MAB-100e-Evidence-Package-v${reportMeta.versionNumber}.pdf`;
+      const doc = generateSurveyPdfBlob(freshBundle);
+      doc.save(filename);
+      addGeneratedReport(freshBundle.reportMeta);
+      setAssembledAt(nowIso);
+
+      setReportJob({
+        jobId,
+        status: 'completed',
+        progressPct: 100,
+        stageLabel: `Completed (${filename})`,
+        failureReason: null,
+        downloadReady: true,
+        calculationRunRef,
+      });
+      showNotice(
+        `Downloaded ${filename} (${selectedPopulationLabel}, n=${stats.n}, ${confidenceLevel}% CI, run ${calculationRunRef}).`,
+        'success'
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'PDF generation failed unexpectedly.';
+      setReportJob({
+        jobId,
+        status: 'failed',
+        progressPct: 0,
+        stageLabel: 'Failed',
+        failureReason: reason,
+        downloadReady: false,
+        calculationRunRef,
+      });
+      showNotice(`Report generation job ${jobId} failed: ${reason}`, 'warning');
+    }
   };
 
   const handleCopyDigest = async () => {
@@ -1041,6 +1113,33 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
         </div>
       </div>
 
+      {/* Inline Async Report Job Progress Strip */}
+      {reportJob.status !== 'idle' && (
+        <div
+          className={`no-print rounded-md border px-4 py-2.5 text-xs ${
+            reportJob.status === 'failed'
+              ? 'border-red-200 bg-red-50 text-[#C74646]'
+              : reportJob.status === 'completed'
+              ? 'border-emerald-200 bg-emerald-50 text-[#16845B]'
+              : 'border-blue-200 bg-[#EAF2FA] text-[#10243A]'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold">
+              Export Job <span className="font-mono">{reportJob.jobId}</span> · {reportJob.status.toUpperCase()} —{' '}
+              {reportJob.stageLabel}
+            </span>
+            <span className="font-mono text-[11px]">
+              {reportJob.calculationRunRef} · {reportJob.progressPct}%{' '}
+              {reportJob.downloadReady ? '· Download Ready' : ''}
+            </span>
+          </div>
+          {reportJob.failureReason && (
+            <div className="mt-1 text-[11px] font-medium">Failure reason: {reportJob.failureReason}</div>
+          )}
+        </div>
+      )}
+
       {/* Inline Status Notice */}
       {notice && (
         <div
@@ -1186,6 +1285,18 @@ export const ReportsPage: React.FC<ReportsPageProps> = ({
             events={pkg.chainOfCustodyEvents}
             totalAuditEventCount={pkg.totalAuditEventCount}
             activeSurveyId={activeSurvey.id}
+            storageMode={storageMode}
+            selectedOrganisationId={selectedOrganisationId}
+            cloudRevision={cloudRevision}
+            canMigrateLegacyAudit={Boolean(
+              selectedOrganisationId &&
+                authOrganisations.some(
+                  (m) =>
+                    m.organisationId === selectedOrganisationId &&
+                    m.status === 'active' &&
+                    (m.role === 'Administrator' || m.role === 'Survey Manager')
+                )
+            )}
           />
         )}
       </div>

@@ -311,13 +311,31 @@ export function buildSurveyReportBundle(params: BuildReportBundleParams): Report
     `All-adult ratio assessment (${sufficiency.allAdultRatioAssessment.regulatoryRef}): ${sufficiency.allAdultRatioAssessment.modeLabel} — ${sufficiency.allAdultRatioAssessment.statusLabel}. ${ratioWeightedDesc}. Evidence source: ${sufficiency.allAdultRatioAssessment.evidenceSourceType ?? 'standard_reference'}, distinct flight instances: ${sufficiency.allAdultRatioAssessment.distinctFlightInstanceCount ?? sufficiency.allAdultRatioAssessment.representativeFlightCount ?? 0}, verified: ${sufficiency.allAdultRatioAssessment.evidenceVerified ? 'yes' : 'no'}.`
   );
   limitations.push(
-    `Aircraft-seat applicability: ${sufficiency.aircraftApplicability.smallAeroplaneBandLabel}; all-adult revised average (30+ rule): ${sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'permitted' : 'not permitted'}; passenger sample floor (separate 40-seat / 50× rule): ${sufficiency.aircraftApplicability.passengerSampleFloorRule}.`
+    `Aircraft-seat applicability [${sufficiency.aircraftApplicability.aircraftCategory} — ${sufficiency.aircraftApplicability.verificationStatus}]: ${sufficiency.aircraftApplicability.smallAeroplaneBandLabel}; all-adult revised average (30+ rule): ${sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'permitted' : 'not permitted'}; passenger sample floor (separate 40-seat / 50× rule): ${sufficiency.aircraftApplicability.passengerSampleFloorRule}.`
   );
-  if (sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey') {
+  if (
+    sufficiency.baggageSufficiency.requiredForSurveyType ||
+    sufficiency.baggageSufficiency.actualPieces > 0
+  ) {
+    const bs = sufficiency.baggageSufficiency;
+    const bagMassDesc =
+      bs.unroundedMeanKg !== null
+        ? `Unrounded mean: ${bs.unroundedMeanKg.toFixed(3)} kg | Proposed standard mass (nearest 0.5 kg): ${
+            sufficiency.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg !== null
+              ? `${sufficiency.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg.toFixed(1)} kg (Eligible — Pending Authority Approval)`
+              : `${bs.roundedStandardMassKg?.toFixed(1) ?? 'N/A'} kg (${sufficiency.standardMassEligibility.checkedBaggageMean.eligibilityStatus})`
+          } | Rounding: ${bs.roundingMethodology} | Source: ${bs.calculationSource} | Ref: ${bs.regulatoryRef}.`
+        : `No valid checked-baggage measurements (${bs.status}: ${bs.rationale}). Ref: ${bs.regulatoryRef}.`;
     limitations.push(
-      `Checked-baggage sufficiency: ${sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / ${sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pieces; GM2 er = ${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%.`
+      `Checked-baggage sufficiency [${bs.status}]: ${bs.actualPieces.toLocaleString()} / ${bs.finalRequiredPieces.toLocaleString()} pieces; GM2 er = ${bs.achievedRelativeAccuracyPct !== null ? `${bs.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs ≤${bs.targetRelativeAccuracyPct.toFixed(2)}%. ${bagMassDesc}`
     );
   }
+  limitations.push(
+    `Survey statistical sufficiency [${sufficiency.statisticalSufficiency.status}]: ${sufficiency.statisticalSufficiency.summary}`
+  );
+  limitations.push(
+    `Revised standard-mass eligibility: All-Adult (${sufficiency.standardMassEligibility.allAdultMean.eligibilityStatus}), Male (${sufficiency.standardMassEligibility.maleMean.eligibilityStatus}), Female (${sufficiency.standardMassEligibility.femaleMean.eligibilityStatus}), Checked Baggage (${sufficiency.standardMassEligibility.checkedBaggageMean.eligibilityStatus}), Ratio-Weighted All-Adult (${sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.eligibilityStatus}). ${sufficiency.standardMassEligibility.authorityNotice}`
+  );
   limitations.push(
     `Sampling probabilities: ${samplingProbabilityDisclosure.disclosureNote}`
   );

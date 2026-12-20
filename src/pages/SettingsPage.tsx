@@ -13,7 +13,8 @@ import {
   Upload,
 } from 'lucide-react';
 import { useAppStore, ROLE_PERMISSIONS } from '../store/useAppStore';
-import type { UserRole } from '../types/domain';
+import type { RegulatorySourceEntry, UserRole } from '../types/domain';
+import { DEFAULT_REGULATORY_SOURCES } from '../data/seedData';
 import { StatusLabel } from '../components/InfoTooltip';
 import {
   buildLocalWorkspaceBackupJson,
@@ -1013,6 +1014,138 @@ export const SettingsPage: React.FC = () => {
         <p className="mt-3 text-[11px] leading-relaxed text-[#64748B]">
           <strong>Optimistic Locking &amp; Offline Policy:</strong> Concurrent cloud writes are protected by revision checks (<code className="font-mono">HTTP 409</code> on conflict) and idempotent SHA-256 migration tracking. Unsynchronised offline edits stay local and are never labelled saved to cloud. Local browser storage is never deleted automatically.
         </p>
+      </section>
+
+      {/* Regulatory Source & Methodology Register */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#172B3A]">
+              Regulatory Source &amp; Methodology Register
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Tracked regulatory editions, effective dates, applicable calculations, verification dates, and open governance questions. Editing source governance notes preserves historical survey{' '}
+              <code className="font-mono">methodologySnapshot</code> records unchanged.
+            </p>
+          </div>
+          {permissions.canManageSettings && (
+            <button
+              type="button"
+              onClick={() => {
+                const updated = {
+                  ...settingsDraft,
+                  regulatorySources:
+                    settingsDraft.regulatorySources && settingsDraft.regulatorySources.length > 0
+                      ? settingsDraft.regulatorySources
+                      : DEFAULT_REGULATORY_SOURCES,
+                };
+                setSettingsDraft(updated);
+                updateSettings(updated);
+                showNotice('Regulatory source register saved (existing survey snapshots preserved).');
+              }}
+              className="inline-flex items-center gap-1.5 rounded bg-[#2463A6] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#10243A]"
+            >
+              <Save className="h-3.5 w-3.5" /> Save Register
+            </button>
+          )}
+        </div>
+
+        <div className="mt-4 space-y-3">
+          {(settingsDraft.regulatorySources || DEFAULT_REGULATORY_SOURCES).map((src, idx) => (
+            <div
+              key={src.id}
+              className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 text-xs"
+            >
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-[#10243A]">{src.title}</div>
+                  <div className="mt-0.5 font-mono text-[11px] text-[#64748B]">
+                    {src.reference} · Version: {src.version} · Published: {src.publicationDate} · Effective:{' '}
+                    {src.effectiveDate}
+                  </div>
+                </div>
+                <StatusLabel status={src.verifiedStatus} />
+              </div>
+
+              <div className="mt-2 text-[11px] text-[#334155]">
+                <strong>Applicable Calculation Scope:</strong> {src.applicableCalculation}
+              </div>
+
+              <div className="mt-2.5 grid gap-2.5 sm:grid-cols-3">
+                <div>
+                  <label className="mb-0.5 block text-[10px] font-medium text-[#64748B]">
+                    Verification Date
+                  </label>
+                  <input
+                    type="date"
+                    disabled={!permissions.canManageSettings}
+                    value={src.verificationDate}
+                    onChange={(e) => {
+                      const list = [...(settingsDraft.regulatorySources || DEFAULT_REGULATORY_SOURCES)];
+                      list[idx] = { ...src, verificationDate: e.target.value };
+                      setSettingsDraft({ ...settingsDraft, regulatorySources: list });
+                    }}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 font-mono text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-0.5 block text-[10px] font-medium text-[#64748B]">
+                    Reviewer
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!permissions.canManageSettings}
+                    value={src.reviewer}
+                    onChange={(e) => {
+                      const list = [...(settingsDraft.regulatorySources || DEFAULT_REGULATORY_SOURCES)];
+                      list[idx] = { ...src, reviewer: e.target.value };
+                      setSettingsDraft({ ...settingsDraft, regulatorySources: list });
+                    }}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 text-[11px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-0.5 block text-[10px] font-medium text-[#64748B]">
+                    Verification Status
+                  </label>
+                  <select
+                    disabled={!permissions.canManageSettings}
+                    value={src.verifiedStatus}
+                    onChange={(e) => {
+                      const list = [...(settingsDraft.regulatorySources || DEFAULT_REGULATORY_SOURCES)];
+                      list[idx] = {
+                        ...src,
+                        verifiedStatus: e.target.value as RegulatorySourceEntry['verifiedStatus'],
+                      };
+                      setSettingsDraft({ ...settingsDraft, regulatorySources: list });
+                    }}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 text-[11px]"
+                  >
+                    <option value="Verified">Verified</option>
+                    <option value="Needs Legal/Authority Review">Needs Legal/Authority Review</option>
+                    <option value="Informational">Informational</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="mb-0.5 block text-[10px] font-medium text-[#64748B]">
+                    Open Governance Questions / Authority Notes
+                  </label>
+                  <input
+                    type="text"
+                    disabled={!permissions.canManageSettings}
+                    value={src.openQuestions}
+                    onChange={(e) => {
+                      const list = [...(settingsDraft.regulatorySources || DEFAULT_REGULATORY_SOURCES)];
+                      list[idx] = { ...src, openQuestions: e.target.value };
+                      setSettingsDraft({ ...settingsDraft, regulatorySources: list });
+                    }}
+                    className="w-full rounded border border-[#E2E8F0] bg-white px-2 py-1 text-[11px]"
+                  />
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
       </section>
 
       {/* Data Minimisation & Privacy */}

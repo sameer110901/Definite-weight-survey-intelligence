@@ -351,3 +351,483 @@ test('Stage F1 (F): Unsaved changes prompt before switch, save_first flushes A b
   assert.equal(deniedInit.ok, false);
   assert.match(deniedInit.error || '', /Access denied/i);
 });
+
+test('Stage F.1.1: Rapid A -> B -> C switching registers switch-intent BEFORE awaits so latest C always wins', async () => {
+  const memberships: SwitchMembershipInfo[] = [
+    { organisationId: 'org-a', organisationName: 'Alpha Air', role: 'Administrator', status: 'active' },
+    { organisationId: 'org-b', organisationName: 'Beta Air', role: 'Administrator', status: 'active' },
+    { organisationId: 'org-c', organisationName: 'Gamma Air', role: 'Administrator', status: 'active' },
+  ];
+  const stateA = buildPopulatedOrgState('org-a', 'Alpha Air', 30);
+  const stateB = buildPopulatedOrgState('org-b', 'Beta Air', 12);
+  const stateC = buildPopulatedOrgState('org-c', 'Gamma Air', 5);
+
+  const pendingB = deferred<OrgSwitchLoadResult>();
+  const pendingC = deferred<OrgSwitchLoadResult>();
+  let bAborted = false;
+
+  const ctrl = new OrgSwitchController({
+    getMemberships: () => memberships,
+    getCurrentUser: () => ({ id: 'u-1', email: 'admin@airline.test' }),
+    initialState: buildPopulatedOrgState('demo', 'Demo', 1),
+    loadWorkspace: (orgId, signal) => {
+      if (orgId === 'org-a') {
+        return Promise.resolve({ ok: true, organisationId: 'org-a', role: 'Administrator', state: stateA, revision: 1 });
+      }
+      if (orgId === 'org-b') {
+        signal?.addEventListener('abort', () => {
+          bAborted = true;
+        });
+        return pendingB.promise;
+      }
+      return pendingC.promise;
+    },
+    saveWorkspace: async (_orgId, _st, rev) => ({ ok: true, revision: rev + 1 }),
+  });
+
+  await ctrl.switchToOrganisation('org-a');
+  const pB = ctrl.switchToOrganisation('org-b');
+  const pC = ctrl.switchToOrganisation('org-c');
+  assert.equal(bAborted, true, 'Switching to C must immediately abort stale B fetch');
+
+  // Resolve C first, then late B second
+  pendingC.resolve({ ok: true, organisationId: 'org-c', role: 'Administrator', state: stateC, revision: 7 });
+  const resC = await pC;
+  assert.equal(resC.ok, true);
+
+  pendingB.resolve({ ok: true, organisationId: 'org-b', role: 'Administrator', state: stateB, revision: 4 });
+  const resB = await pB;
+  assert.equal(resB.ok, false);
+  assert.equal(resB.superseded, true);
+
+  const snap = ctrl.getSnapshot();
+  assert.equal(snap.selectedOrganisationId, 'org-c');
+  assert.equal(snap.state.organisation.id, 'org-c');
+  assert.equal(snap.state.passengerMeasurements.length, 5);
+  assert.equal(snap.revision, 7);
+});
+
+test('Stage F.1.1: Two overlapping switches while save_first database save is pending guarantee C wins and A saves ONLY to A', async () => {
+  const memberships: SwitchMembershipInfo[] = [
+    { organisationId: 'org-a', organisationName: 'Alpha Air', role: 'Administrator', status: 'active' },
+    { organisationId: 'org-b', organisationName: 'Beta Air', role: 'Administrator', status: 'active' },
+    { organisationId: 'org-c', organisationName: 'Gamma Air', role: 'Administrator', status: 'active' },
+  ];
+  const stateA = buildPopulatedOrgState('org-a', 'Alpha Air', 10);
+  const stateB = buildPopulatedOrgState('org-b', 'Beta Air', 4);
+  const stateC = buildPopulatedOrgState('org-c', 'Gamma Air', 2);
+
+  const pendingSaveA = deferred<OrgSwitchSaveResult>();
+  const savedTargets: Array<{ orgId: string; revision: number; paxCount: number }> = [];
+  const loadCalls: string[] = [];
+
+  const ctrl = new OrgSwitchController({
+    getMemberships: () => memberships,
+    getCurrentUser: () => ({ id: 'u-1', email: 'admin@airline.test' }),
+    initialState: buildPopulatedOrgState('demo', 'Demo', 1),
+    loadWorkspace: async (orgId) => {
+      loadCalls.push(orgId);
+      if (orgId === 'org-a') return { ok: true, organisationId: 'org-a', role: 'Administrator', state: stateA, revision: 3 };
+      if (orgId === 'org-b') return { ok: true, organisationId: 'org-b', role: 'Administrator', state: stateB, revision: 1 };
+      return { ok: true, organisationId: 'org-c', role: 'Administrator', state: stateC, revision: 9 };
+    },
+    saveWorkspace: (orgId, st, rev) => {
+      savedTargets.push({ orgId, revision: rev, paxCount: st.passengerMeasurements.length });
+      return pendingSaveA.promise;
+    },
+  });
+
+  await ctrl.switchToOrganisation('org-a');
+  ctrl.applyLocalEdit((prev) => ({
+    ...prev,
+    passengerMeasurements: [...prev.passengerMeasurements, makePax('srv-a1', 11)],
+  }));
+
+  // First switch A -> B (save_first starts awaiting pendingSaveA)
+  const pB = ctrl.switchToOrganisation('org-b', { unsavedStrategy: 'save_first' });
+  // Second overlapping switch A -> C starts BEFORE A's save resolves
+  const pC = ctrl.switchToOrganisation('org-c', { unsavedStrategy: 'discard' });
+
+  // Resolve A's save
+  pendingSaveA.resolve({ ok: true, revision: 4 });
+  const [resB, resC] = await Promise.all([pB, pC]);
+
+  assert.equal(resB.ok, false);
+  assert.equal(resB.superseded, true, 'First switch must be superseded immediately because intent incremented before await');
+  assert.equal(resC.ok, true);
+  assert.deepEqual(savedTargets, [{ orgId: 'org-a', revision: 3, paxCount: 11 }]);
+  assert.ok(!loadCalls.includes('org-b'), 'Superseded switch B must never even load B');
+  assert.equal(ctrl.getSnapshot().selectedOrganisationId, 'org-c');
+  assert.equal(ctrl.getSnapshot().state.passengerMeasurements.length, 2);
+});
+
+test('Stage F.1.1: Switch while autosave debounce timer is armed cancels timer and never saves Org A into Org B', async () => {
+  const memberships: SwitchMembershipInfo[] = [
+    { organisationId: 'org-a', organisationName: 'Alpha Air', role: 'Administrator', status: 'active' },
+    { organisationId: 'org-b', organisationName: 'Beta Air', role: 'Administrator', status: 'active' },
+  ];
+  const saves: string[] = [];
+
+  const ctrl = new OrgSwitchController({
+    getMemberships: () => memberships,
+    getCurrentUser: () => ({ id: 'u-1', email: 'admin@airline.test' }),
+    initialState: buildPopulatedOrgState('demo', 'Demo', 1),
+    autosaveDebounceMs: 40,
+    loadWorkspace: async (orgId) =>
+      orgId === 'org-a'
+        ? { ok: true, organisationId: 'org-a', role: 'Administrator', state: buildPopulatedOrgState('org-a', 'Alpha', 15), revision: 1 }
+        : { ok: true, organisationId: 'org-b', role: 'Administrator', state: buildPopulatedOrgState('org-b', 'Beta', 2), revision: 5 },
+    saveWorkspace: async (orgId, _st, rev) => {
+      saves.push(orgId);
+      return { ok: true, revision: rev + 1 };
+    },
+  });
+
+  await ctrl.switchToOrganisation('org-a');
+  // Trigger local edit -> arms 40ms debounce timer for org-a
+  ctrl.applyLocalEdit((prev) => ({
+    ...prev,
+    passengerMeasurements: [...prev.passengerMeasurements, makePax('srv-a1', 99)],
+  }));
+
+  // Immediately discard and switch to org-b BEFORE 40ms debounce fires
+  const resB = await ctrl.switchToOrganisation('org-b', { unsavedStrategy: 'discard' });
+  assert.equal(resB.ok, true);
+
+  // Wait past debounce window to ensure cancelled timer does not fire against B
+  await new Promise((r) => setTimeout(r, 70));
+  assert.deepEqual(saves, [], 'Cancelled autosave timer from Org A must never save into Org B');
+  assert.equal(ctrl.getSnapshot().selectedOrganisationId, 'org-b');
+  assert.equal(ctrl.getSnapshot().state.passengerMeasurements.length, 2);
+});
+
+test('Stage F.1.1: Switch while HTTP save for A is in flight & switch after session expiry stay isolated', async () => {
+  let user: { id: string; email: string } | null = { id: 'u-1', email: 'admin@airline.test' };
+  const memberships: SwitchMembershipInfo[] = [
+    { organisationId: 'org-a', organisationName: 'Alpha Air', role: 'Administrator', status: 'active' },
+    { organisationId: 'org-b', organisationName: 'Beta Air', role: 'Administrator', status: 'active' },
+  ];
+  const pendingHttpSaveA = deferred<OrgSwitchSaveResult>();
+
+  const ctrl = new OrgSwitchController({
+    getMemberships: () => (user ? memberships : []),
+    getCurrentUser: () => user,
+    initialState: buildPopulatedOrgState('demo', 'Demo', 1),
+    loadWorkspace: async (orgId) =>
+      orgId === 'org-a'
+        ? { ok: true, organisationId: 'org-a', role: 'Administrator', state: buildPopulatedOrgState('org-a', 'Alpha', 8), revision: 1 }
+        : { ok: true, organisationId: 'org-b', role: 'Administrator', state: buildPopulatedOrgState('org-b', 'Beta', 3), revision: 12 },
+    saveWorkspace: () => pendingHttpSaveA.promise,
+  });
+
+  await ctrl.switchToOrganisation('org-a');
+  ctrl.applyLocalEdit((prev) => ({
+    ...prev,
+    passengerMeasurements: [...prev.passengerMeasurements, makePax('srv-a1', 50)],
+  }));
+
+  // Manual save of Org A in-flight
+  const pSaveA = ctrl.saveCurrentWorkspace();
+  // Immediately switch to B (discarding newer local edits while save HTTP is already in flight)
+  const pSwitchB = ctrl.switchToOrganisation('org-b', { unsavedStrategy: 'discard' });
+
+  // Immediately upon switch, A's 9 records are hidden while awaiting B
+  assert.equal(ctrl.getSnapshot().state.passengerMeasurements.length, 0);
+  assert.equal(ctrl.getSnapshot().viewState, 'loading');
+
+  // Even if A's old HTTP save fails AFTER switch initiated, B must not be poisoned
+  pendingHttpSaveA.resolve({ ok: false, revision: 1, error: 'HTTP 500 timeout' });
+  await pSaveA;
+  const resB = await pSwitchB;
+  assert.equal(resB.ok, true);
+  assert.equal(ctrl.getSnapshot().selectedOrganisationId, 'org-b');
+  assert.equal(ctrl.getSnapshot().viewState, 'loaded');
+  assert.equal(ctrl.getSnapshot().revision, 12);
+  assert.equal(ctrl.getSnapshot().error, null);
+
+  // Expire session and attempt another switch
+  user = null;
+  ctrl.markSessionExpired();
+  assert.equal(ctrl.getSnapshot().selectedOrganisationId, null);
+  assert.equal(ctrl.getSnapshot().state.passengerMeasurements.length, 0);
+  const expiredSwitch = await ctrl.switchToOrganisation('org-a');
+  assert.equal(expiredSwitch.ok, false);
+  assert.match(expiredSwitch.error || '', /Access denied/i);
+});
+
+test('Stage F.1.1 (Integration): Real AppProvider isolates Org A, Empty Org B, Rapid A->B->C switches, save_first, and session expiry', async () => {
+  const React = await import('react');
+  const { act } = React;
+  const { createRoot } = await import('react-dom/client');
+
+  // Install lightweight DOM + Storage shims for real React 19 AppProvider execution
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  const prevLocalStorage = (globalThis as Record<string, unknown>).localStorage;
+  const prevFetch = globalThis.fetch;
+  const prevIframe = (globalThis as Record<string, unknown>).HTMLIFrameElement;
+  const prevActEnv = (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT;
+
+  (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+  class FakeEl {
+    nodeType = 1;
+    tagName: string;
+    childNodes: unknown[] = [];
+    parentNode: unknown = null;
+    ownerDocument: unknown;
+    style: Record<string, unknown> = {};
+    constructor(tag: string, doc: unknown) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = doc;
+    }
+    appendChild(c: Record<string, unknown>) {
+      c.parentNode = this;
+      this.childNodes.push(c);
+      return c;
+    }
+    removeChild(c: unknown) {
+      this.childNodes = this.childNodes.filter((x) => x !== c);
+      return c;
+    }
+    insertBefore(c: Record<string, unknown>, ref: unknown) {
+      const idx = this.childNodes.indexOf(ref);
+      if (idx >= 0) this.childNodes.splice(idx, 0, c);
+      else this.childNodes.push(c);
+      c.parentNode = this;
+      return c;
+    }
+    setAttribute() {}
+    removeAttribute() {}
+    addEventListener() {}
+    removeEventListener() {}
+  }
+  class FakeIframe {}
+  const doc: Record<string, unknown> = {
+    nodeType: 9,
+    activeElement: null,
+    createElement: (t: string) => new FakeEl(t, doc),
+    createTextNode: (v: string) => ({ nodeType: 3, nodeValue: v, textContent: v, ownerDocument: doc, parentNode: null }),
+    createComment: (v: string) => ({ nodeType: 8, nodeValue: v, ownerDocument: doc, parentNode: null }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  doc.documentElement = new FakeEl('html', doc);
+  doc.body = new FakeEl('body', doc);
+  doc.defaultView = { HTMLIFrameElement: FakeIframe };
+
+  const storageMap = new Map<string, string>();
+  const mockLocalStorage = {
+    getItem: (k: string) => (storageMap.has(k) ? storageMap.get(k)! : null),
+    setItem: (k: string, v: string) => {
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k: string) => {
+      storageMap.delete(k);
+    },
+    clear: () => storageMap.clear(),
+  };
+
+  (globalThis as Record<string, unknown>).HTMLIFrameElement = FakeIframe;
+  (globalThis as Record<string, unknown>).document = doc;
+  (globalThis as Record<string, unknown>).window = globalThis;
+  (globalThis as Record<string, unknown>).localStorage = mockLocalStorage;
+
+  const orgDb = new Map<string, { payload: AppState; revision: number }>([
+    ['org-a', { payload: buildPopulatedOrgState('org-a', 'Alpha Air', 100), revision: 4 }],
+    ['org-c', { payload: buildPopulatedOrgState('org-c', 'Gamma Air', 6), revision: 8 }],
+  ]);
+  const putRequests: Array<{ organisationId: string; expectedRevision: number; paxCount: number }> = [];
+  let delayedOrgBLoad: ReturnType<typeof deferred<Response>> | null = null;
+  let sessionValid = true;
+
+  const jsonRes = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.startsWith('/api/stations/readiness')) {
+      return jsonRes({
+        activeTopology: 'simulator_only',
+        readyForHardwareIngestion: false,
+        latestEventSeq: 0,
+        inbound: { configured: false, meetsMinLength: false },
+        outbound: { apiKeyConfigured: false, baseUrlOrigin: null, probe: { status: 'not_configured' } },
+      });
+    }
+    if (url === '/api/auth/session') {
+      return jsonRes({
+        configured: true,
+        authenticated: sessionValid,
+        user: sessionValid ? { id: 'u-int-1', email: 'mgr@airline.test' } : null,
+        organisations: sessionValid
+          ? [
+              { userId: 'u-int-1', organisationId: 'org-a', organisationName: 'Alpha Air', role: 'Survey Manager', status: 'active' },
+              { userId: 'u-int-1', organisationId: 'org-b', organisationName: 'Beta Air', role: 'Survey Manager', status: 'active' },
+              { userId: 'u-int-1', organisationId: 'org-c', organisationName: 'Gamma Air', role: 'Survey Manager', status: 'active' },
+            ]
+          : [],
+      });
+    }
+    if (url === '/api/auth/refresh') {
+      return jsonRes({ authenticated: false }, 401);
+    }
+    if (url.startsWith('/api/workspace?')) {
+      if (!sessionValid) return jsonRes({ error: 'Expired' }, 401);
+      const parsedUrl = new URL(url, 'http://localhost');
+      const orgId = parsedUrl.searchParams.get('organisationId') || '';
+      if (orgId === 'org-b' && delayedOrgBLoad) {
+        return delayedOrgBLoad.promise;
+      }
+      const hit = orgDb.get(orgId);
+      if (!hit) {
+        return jsonRes({ organisationId: orgId, role: 'Survey Manager', snapshot: null });
+      }
+      return jsonRes({
+        organisationId: orgId,
+        role: 'Survey Manager',
+        snapshot: {
+          payload: hit.payload,
+          revision: hit.revision,
+          schemaVersion: 2,
+          checksumSha256: 'test-checksum',
+        },
+      });
+    }
+    if (url === '/api/workspace' && init?.method === 'PUT') {
+      const body = JSON.parse(String(init.body || '{}')) as {
+        organisationId: string;
+        expectedRevision: number;
+        payload: AppState;
+      };
+      putRequests.push({
+        organisationId: body.organisationId,
+        expectedRevision: body.expectedRevision,
+        paxCount: body.payload.passengerMeasurements.length,
+      });
+      const current = orgDb.get(body.organisationId);
+      const nextRev = (current?.revision ?? 0) + 1;
+      orgDb.set(body.organisationId, { payload: body.payload, revision: nextRev });
+      return jsonRes({ ok: true, revision: nextRev, organisationId: body.organisationId });
+    }
+    return jsonRes({ ok: true });
+  }) as typeof fetch;
+
+  try {
+    const { AppProvider, useAppStore } = await import('../store/useAppStore');
+    let latestStore!: ReturnType<typeof useAppStore>;
+    function Harness() {
+      latestStore = useAppStore();
+      return null;
+    }
+
+    const container = (doc.createElement as (t: string) => unknown)('div');
+    const root = createRoot(container as Element);
+
+    await act(async () => {
+      root.render(React.createElement(AppProvider, null, React.createElement(Harness)));
+    });
+    // Flush async session + initial org-a hydration
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    assert.equal(latestStore.selectedOrganisationId, 'org-a');
+    assert.equal(latestStore.workspaceViewState, 'loaded');
+    assert.equal(latestStore.state.passengerMeasurements.length, 100);
+    assert.equal(latestStore.state.organisation.id, 'org-a');
+
+    // Switch to EMPTY Org B -> A's 100 records vanish, viewState='empty_org', zero PUTs sent to B
+    await act(async () => {
+      const swB = await latestStore.selectOrganisation('org-b');
+      assert.equal(swB.ok, true);
+    });
+    assert.equal(latestStore.selectedOrganisationId, 'org-b');
+    assert.equal(latestStore.workspaceViewState, 'empty_org');
+    assert.equal(latestStore.state.organisation.id, 'org-b');
+    assert.equal(latestStore.state.passengerMeasurements.length, 0);
+    assert.equal(latestStore.state.surveys.length, 0);
+    assert.equal(putRequests.length, 0);
+
+    // Switch back to Org A, edit 1 passenger, verify save_first flushes ONLY to org-a before switching to C
+    await act(async () => {
+      await latestStore.selectOrganisation('org-a');
+    });
+    act(() => {
+      latestStore.addPassengerMeasurement(makePax('srv-a1', 101));
+    });
+    assert.equal(latestStore.hasUnsavedCloudChanges, true);
+
+    await act(async () => {
+      const promptRes = await latestStore.selectOrganisation('org-c');
+      assert.equal(promptRes.requiresUnsavedDecision, true);
+    });
+    assert.equal(latestStore.selectedOrganisationId, 'org-a', 'Prompt must keep Org A intact');
+
+    await act(async () => {
+      const saveFirstRes = await latestStore.selectOrganisation('org-c', { unsavedStrategy: 'save_first' });
+      assert.equal(saveFirstRes.ok, true);
+    });
+    assert.equal(latestStore.selectedOrganisationId, 'org-c');
+    assert.equal(latestStore.state.passengerMeasurements.length, 6);
+    assert.deepEqual(putRequests, [{ organisationId: 'org-a', expectedRevision: 4, paxCount: 101 }]);
+
+    // Rapid switch C -> B (slow) -> A (fast), resolve late B after A succeeds -> A must remain active
+    delayedOrgBLoad = deferred<Response>();
+    let pSwitchB!: Promise<{ ok: boolean; error?: string }>;
+    let pSwitchA!: Promise<{ ok: boolean; error?: string }>;
+    await act(async () => {
+      pSwitchB = latestStore.selectOrganisation('org-b');
+      pSwitchA = latestStore.selectOrganisation('org-a');
+      await pSwitchA;
+    });
+    assert.equal(latestStore.selectedOrganisationId, 'org-a');
+    assert.equal(latestStore.state.passengerMeasurements.length, 101);
+
+    await act(async () => {
+      delayedOrgBLoad!.resolve(
+        jsonRes({
+          organisationId: 'org-b',
+          role: 'Survey Manager',
+          snapshot: {
+            payload: buildPopulatedOrgState('org-b', 'Beta Air', 77),
+            revision: 99,
+            schemaVersion: 2,
+            checksumSha256: 'late',
+          },
+        })
+      );
+      const lateB = await pSwitchB;
+      assert.equal(lateB.ok, false);
+    });
+    assert.equal(latestStore.selectedOrganisationId, 'org-a');
+    assert.equal(latestStore.state.passengerMeasurements.length, 101);
+
+    // Unauthorised org switch denied
+    await act(async () => {
+      const denied = await latestStore.selectOrganisation('org-unauthorized');
+      assert.equal(denied.ok, false);
+      assert.match(denied.error || '', /Access denied/i);
+    });
+
+    // Session expiry during load clears org state cleanly
+    sessionValid = false;
+    await act(async () => {
+      const expRes = await latestStore.selectOrganisation('org-c');
+      assert.equal(expRes.ok, false);
+    });
+    assert.equal(latestStore.selectedOrganisationId, null);
+    assert.equal(latestStore.state.passengerMeasurements.length, 0);
+
+    await act(async () => {
+      root.unmount();
+    });
+  } finally {
+    globalThis.fetch = prevFetch;
+    (globalThis as Record<string, unknown>).window = prevWindow;
+    (globalThis as Record<string, unknown>).document = prevDoc;
+    (globalThis as Record<string, unknown>).localStorage = prevLocalStorage;
+    (globalThis as Record<string, unknown>).HTMLIFrameElement = prevIframe;
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  }
+});
+

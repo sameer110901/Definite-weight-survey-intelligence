@@ -17,6 +17,10 @@ import {
   evaluateDeviceRegulatoryCompliance,
   isPassengerWeighingDevice,
 } from './equipmentCompliance';
+import {
+  countDistinctFlightInstances,
+  getCanonicalFlightInstanceKey,
+} from './statistics';
 
 function countDecimalPlaces(num: number): number {
   if (!Number.isFinite(num)) return 0;
@@ -714,7 +718,15 @@ export function evaluateSurveyDataQuality(
   }
 
   const distinctRoutes = Array.from(new Set(activePax.map((m) => m.routeCode).filter(Boolean)));
-  const distinctFlights = Array.from(new Set(activePax.map((m) => m.flightNumber).filter(Boolean)));
+  const flightInstanceCounts = countDistinctFlightInstances(activePax);
+  const distinctFlightInstances = Array.from(
+    new Set(
+      activePax
+        .map((m) => getCanonicalFlightInstanceKey(m).flightLabel)
+        .filter((x): x is string => Boolean(x))
+    )
+  );
+  const distinctFlights = distinctFlightInstances;
   const distinctDates = Array.from(new Set(activePax.map((m) => m.date).filter(Boolean))).sort();
   const distinctSeasons = Array.from(new Set(activePax.map((m) => m.season).filter(Boolean)));
   const outboundCount = activePax.filter((m) => m.direction === 'Outbound').length;
@@ -874,7 +886,10 @@ export function evaluateSurveyDataQuality(
   };
 
   const avgPaxPerFlight =
-    distinctFlights.length > 0 ? activePax.length / distinctFlights.length : 0;
+    flightInstanceCounts.distinctFlightCount > 0
+      ? Math.max(0, activePax.length - flightInstanceCounts.missingFlightIdentifierCount) /
+        flightInstanceCounts.distinctFlightCount
+      : 0;
 
   const representativenessItems: RepresentativenessAssessmentItem[] = [
     makeRepItem(
@@ -889,10 +904,10 @@ export function evaluateSurveyDataQuality(
     makeRepItem(
       'flights_per_route',
       'Flights per route',
-      `${distinctFlights.length} flight(s) across ${Math.max(1, distinctRoutes.length)} route(s)`,
-      distinctFlights.length < 3 ? 'High' : distinctFlights.length < 8 ? 'Moderate' : 'Low',
+      `${flightInstanceCounts.distinctFlightCount} distinct flight instance(s) across ${Math.max(1, distinctRoutes.length)} route(s)`,
+      flightInstanceCounts.distinctFlightCount < 3 ? 'High' : flightInstanceCounts.distinctFlightCount < 8 ? 'Moderate' : 'Low',
       distinctFlights.length > 0
-        ? `Distinct flights observed: ${distinctFlights.join(', ')}.`
+        ? `Distinct flight instances observed (${distinctFlights.length}): ${distinctFlights.slice(0, 12).join(', ')}${distinctFlights.length > 12 ? ', …' : ''}.${flightInstanceCounts.missingFlightIdentifierCount > 0 ? ` ${flightInstanceCounts.missingFlightIdentifierCount} row(s) missing flight identifiers tracked separately.` : ''}`
         : 'No flight identifiers logged.'
     ),
     makeRepItem(

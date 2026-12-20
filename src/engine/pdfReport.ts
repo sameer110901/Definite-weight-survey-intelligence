@@ -361,8 +361,12 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
     'Unadjusted (independent-observation approximation; intra-flight correlation not adjusted)'
   );
   addKeyValueRow(
-    'Sample Sufficiency Status:',
-    `${sufficiency.completionPct.toFixed(1)}% of ${sufficiency.requiredSample.toLocaleString()} all-adult target (${sufficiency.easaAllConditionsMet ? 'All EASA numerical conditions met' : sufficiency.regulatoryMinimumReached ? 'Minimum count reached; accuracy/other conditions pending' : 'Numerical sampling threshold not yet reached'})`
+    'Statistical Sufficiency:',
+    `${sufficiency.statisticalSufficiency.status} — ${sufficiency.statisticalSufficiency.summary}`
+  );
+  addKeyValueRow(
+    'Standard-Mass Eligibility:',
+    `All-Adult: ${sufficiency.standardMassEligibility.allAdultMean.eligibilityStatus} | Male: ${sufficiency.standardMassEligibility.maleMean.eligibilityStatus} | Female: ${sufficiency.standardMassEligibility.femaleMean.eligibilityStatus} | Baggage: ${sufficiency.standardMassEligibility.checkedBaggageMean.eligibilityStatus} | Ratio-Weighted: ${sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.eligibilityStatus}`
   );
   addKeyValueRow(
     'Representativeness Review:',
@@ -495,18 +499,19 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
         `<=${sufficiency.femaleEasaRelativeAccuracy.targetRelativeAccuracyPct.toFixed(2)}%`,
         sufficiency.femaleEasaRelativeAccuracy.thresholdMet ? 'Met' : 'Not Met',
       ],
-      ...(sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey'
+      ...(sufficiency.baggageSufficiency.requiredForSurveyType ||
+      sufficiency.baggageSufficiency.actualPieces > 0
         ? [
             [
               'Checked Baggage',
               `${sufficiency.baggageSufficiency.actualPieces} / ${sufficiency.baggageSufficiency.finalRequiredPieces}`,
-              'N/A',
-              'N/A',
+              fmtMass(sufficiency.baggageSufficiency.unroundedMeanKg, 3, ''),
+              fmtMass(bagStats.stdDev, 2, ''),
               sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null
                 ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(3)}%`
                 : 'N/A',
               `<=${sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%`,
-              sufficiency.baggageSufficiency.overallMet ? 'Met' : 'Not Met',
+              sufficiency.baggageSufficiency.status,
             ],
           ]
         : []),
@@ -521,19 +526,64 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
     'Ratio-Weighted All-Adult Mean:',
     sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== null &&
       sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== undefined
-      ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg unrounded / ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg rounded [${sufficiency.allAdultRatioAssessment.ratioWeightedStatus ?? 'N/A'}] | Pooled: ${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== null && sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== undefined ? `${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg.toFixed(2)} kg` : 'N/A'}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== null && sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== undefined ? ` (delta ${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg >= 0 ? '+' : ''}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg.toFixed(2)} kg)` : ''}`
-      : `Unavailable (${sufficiency.allAdultRatioAssessment.ratioWeightedStatus ?? 'Unavailable'})`
+      ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg unrounded / ${
+          sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.proposedStandardMassKg !== null
+            ? `${sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.proposedStandardMassKg} kg proposed`
+            : `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg provisional (NOT valid final)`
+        } [${sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.eligibilityStatus}] | Pooled: ${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== null && sufficiency.allAdultRatioAssessment.pooledAdultMeanKg !== undefined ? `${sufficiency.allAdultRatioAssessment.pooledAdultMeanKg.toFixed(2)} kg` : 'N/A'}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== null && sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg !== undefined ? ` (delta ${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg >= 0 ? '+' : ''}${sufficiency.allAdultRatioAssessment.pooledVsRatioDeltaKg.toFixed(2)} kg)` : ''}`
+      : `Unavailable (${sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.eligibilityStatus})`
   );
   addKeyValueRow(
     'Aircraft-Seat Applicability:',
-    `${sufficiency.aircraftApplicability.smallAeroplaneBandLabel} | All-adult revised (30+): ${sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'Yes' : 'No'} | Sample floor (40-seat/50x): ${sufficiency.aircraftApplicability.passengerSampleFloorRule}`
+    `[${sufficiency.aircraftApplicability.aircraftCategory} · ${sufficiency.aircraftApplicability.verificationStatus}] ${sufficiency.aircraftApplicability.smallAeroplaneBandLabel} | All-adult revised (30+): ${sufficiency.aircraftApplicability.allAdultRevisedAllowed ? 'Yes' : 'No'} | Sample floor (40-seat/50x): ${sufficiency.aircraftApplicability.passengerSampleFloorRule}`
   );
-  if (sufficiency.baggageSufficiency && survey.surveyType !== 'Passenger Weight Survey') {
+  if (
+    sufficiency.baggageSufficiency.requiredForSurveyType ||
+    sufficiency.baggageSufficiency.actualPieces > 0
+  ) {
+    const bs = sufficiency.baggageSufficiency;
+    const bagStd = sufficiency.standardMassEligibility.checkedBaggageMean;
     addKeyValueRow(
       'Checked-Baggage Sufficiency:',
-      `${sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / ${sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs (GM2 er ${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs <=${sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%)`
+      `[${bs.status}] ${bs.actualPieces.toLocaleString()} / ${bs.finalRequiredPieces.toLocaleString()} pcs (GM2 er ${bs.achievedRelativeAccuracyPct !== null ? `${bs.achievedRelativeAccuracyPct.toFixed(3)}%` : 'N/A'} vs <=${bs.targetRelativeAccuracyPct.toFixed(2)}%) — ${bs.rationale}`
+    );
+    addKeyValueRow(
+      'Baggage Standard Mass (0.5 kg):',
+      `Unrounded Mean: ${fmtMass(bs.unroundedMeanKg, 3)} | Proposed Standard Mass: ${
+        bagStd.proposedStandardMassKg !== null
+          ? `${bagStd.proposedStandardMassKg.toFixed(1)} kg`
+          : `Not Eligible (${bagStd.eligibilityStatus}${bagStd.provisionalEstimateKg !== null ? `; provisional ${bagStd.provisionalEstimateKg.toFixed(1)} kg` : ''})`
+      } | Rounding: ${bs.roundingMethodology} | Source: ${bs.calculationSource} | Ref: ${bs.regulatoryRef}`
     );
   }
+  addSubheading('Revised Standard-Mass Eligibility Matrix (Authority Approval Never Automated)');
+  addCompactTable(
+    [
+      { header: 'Mass Output', width: 42 },
+      { header: 'Unrounded', width: 22, align: 'right' },
+      { header: 'Proposed / Prov.', width: 28, align: 'right' },
+      { header: 'Eligibility Status', width: 34 },
+      { header: 'Rounding & Regulatory Ref', width: maxW - 126 },
+    ],
+    [
+      sufficiency.standardMassEligibility.allAdultMean,
+      sufficiency.standardMassEligibility.maleMean,
+      sufficiency.standardMassEligibility.femaleMean,
+      sufficiency.standardMassEligibility.checkedBaggageMean,
+      sufficiency.standardMassEligibility.ratioWeightedAllAdultMean,
+    ].map((item) => [
+      item.label,
+      fmtMass(item.unroundedMeanKg, 3),
+      item.proposedStandardMassKg !== null
+        ? `${item.key === 'checkedBaggageMean' ? item.proposedStandardMassKg.toFixed(1) : item.proposedStandardMassKg} kg`
+        : item.provisionalEstimateKg !== null
+        ? `${item.key === 'checkedBaggageMean' ? item.provisionalEstimateKg.toFixed(1) : item.provisionalEstimateKg} kg (Prov.)`
+        : 'N/A',
+      item.eligibilityStatus,
+      `${item.roundingMethodology} | ${item.regulatoryRef}`,
+    ]),
+    6.9
+  );
   addKeyValueRow('Primary Measurement Method:', survey.primaryMethod);
   addParagraph(
     `Registered Devices: ${linkedDevices.map((d) => `${d.deviceId} (${d.manufacturer} ${d.model}, cert ${d.calibrationCertRef || 'missing'}, exp ${d.calibrationExpiryDate || 'N/A'})`).join('; ') || 'None linked'}`,
@@ -794,13 +844,24 @@ export function generateSurveyPdfBlob(bundle: ReportDataBundle): jsPDF {
   // ============================================================================
   // CHECKED BAGGAGE (STRICTLY SEPARATE)
   // ============================================================================
-  if (baggageCount > 0) {
+  if (baggageCount > 0 || sufficiency.baggageSufficiency.requiredForSurveyType) {
+    const bs = sufficiency.baggageSufficiency;
+    const bagStd = sufficiency.standardMassEligibility.checkedBaggageMean;
     addSectionHeading(`${secNum++}. Checked Baggage Survey Results (Separate Population)`);
     addParagraph(
       'Checked baggage measurements are captured and analysed strictly separately from passenger and carry-on mass.'
     );
-    addKeyValueRow('Valid Baggage Pieces (n):', bagStats.n.toLocaleString());
-    addKeyValueRow('Mean / Median Baggage Mass:', `${fmtMass(bagStats.mean)} / ${fmtMass(bagStats.median)}`);
+    addKeyValueRow('Baggage Sufficiency Status:', `${bs.status} — ${bs.rationale}`);
+    addKeyValueRow('Valid Baggage Pieces (n):', `${bagStats.n.toLocaleString()} (excluded/invalid ignored: ${bs.excludedOrInvalidPieces})`);
+    addKeyValueRow('Unrounded Mean / Median:', `${fmtMass(bagStats.mean, 3)} / ${fmtMass(bagStats.median, 2)}`);
+    addKeyValueRow(
+      'Proposed Baggage Standard Mass:',
+      bagStd.proposedStandardMassKg !== null
+        ? `${bagStd.proposedStandardMassKg.toFixed(1)} kg (Eligible — Pending Authority Approval)`
+        : `Not Eligible (${bagStd.eligibilityStatus}${bagStd.provisionalEstimateKg !== null ? `; provisional nearest-0.5 kg estimate: ${bagStd.provisionalEstimateKg.toFixed(1)} kg` : ''})`
+    );
+    addKeyValueRow('Rounding Methodology:', bs.roundingMethodology);
+    addKeyValueRow('Calculation Source & Ref:', `${bs.calculationSource} | ${bs.regulatoryRef}`);
     addKeyValueRow('Std Deviation:', fmtMass(bagStats.stdDev));
     addKeyValueRow(
       `${confidenceLevel}% Confidence Interval:`,

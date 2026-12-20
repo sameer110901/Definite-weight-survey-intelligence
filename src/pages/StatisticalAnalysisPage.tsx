@@ -21,6 +21,7 @@ import {
   evaluateSampleSufficiency,
   filterEligiblePassengerRows,
 } from '../engine/statistics';
+import { roundCheckedBaggageMassKg } from '../engine/sampling';
 import {
   BoxPlotChart,
   CumulativeAndDensityChart,
@@ -714,18 +715,23 @@ export const StatisticalAnalysisPage: React.FC = () => {
                   <div className="flex items-start gap-1.5 font-semibold">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D98B20]" />
                     <span>
-                      Flight Clustering Caveat ({stats.confidenceInterval.flightClusterCount} unique flights)
+                      Flight Clustering Caveat ({stats.confidenceInterval.flightClusterCount} distinct flight instance(s) · {stats.confidenceInterval.clusterAssessment?.concentrationLevel || 'Clustered'})
                     </span>
                   </div>
                   <p className="mt-1 text-[11px] leading-relaxed">
-                    Standard t-intervals assume independent passenger observations. Because passengers are grouped across {stats.confidenceInterval.flightClusterCount} flight(s), intra-flight correlation may narrow nominal SE; cluster-adjusted inference is not yet computed in this prototype.
+                    Standard t-intervals assume independent passenger observations. Because passengers span {stats.confidenceInterval.flightClusterCount} distinct flight instance(s) (avg {stats.confidenceInterval.clusterAssessment?.meanObservationsPerFlight.toFixed(1) ?? 'N/A'} obs/flight{stats.confidenceInterval.clusterAssessment?.maxFlightNumber ? `; peak: ${stats.confidenceInterval.clusterAssessment.maxFlightNumber} at ${stats.confidenceInterval.clusterAssessment.maxFlightSharePct.toFixed(1)}%` : ''}), intra-flight correlation may narrow nominal SE; no cluster-adjusted CI is invented.
                   </p>
+                  {(stats.confidenceInterval.clusterAssessment?.missingFlightIdentifierCount ?? 0) > 0 && (
+                    <p className="mt-1 text-[11px] font-medium text-red-900">
+                      {stats.confidenceInterval.clusterAssessment?.missingFlightIdentifierCount} observation(s) lack flight identifiers and are tracked separately without collapsing.
+                    </p>
+                  )}
                 </div>
               ) : (
                 <p className="text-[11px] text-[#64748B]">
                   {stats.n < 2
                     ? 'At least 2 eligible observations are required to calculate sample variance and t-based confidence bounds.'
-                    : `Confidence bounds reflect ${stats.confidenceInterval.flightClusterCount} distinct flight(s) assuming independent observations.`}
+                    : `Confidence bounds reflect ${stats.confidenceInterval.flightClusterCount} distinct flight instance(s) assuming independent observations.${(stats.confidenceInterval.clusterAssessment?.missingFlightIdentifierCount ?? 0) > 0 ? ` ${stats.confidenceInterval.clusterAssessment?.missingFlightIdentifierCount} record(s) lack flight identifiers.` : ''}`}
                 </p>
               )}
             </section>
@@ -870,25 +876,109 @@ export const StatisticalAnalysisPage: React.FC = () => {
                 <div className="rounded-md border border-[#E2E8F0] bg-[#F5F7FA] p-3.5">
                   <div className="flex items-center justify-between gap-1 font-semibold text-[#10243A]">
                     <span>Checked-Baggage Sufficiency</span>
-                    <StatusLabel
-                      status={
-                        sufficiency.baggageSufficiency?.overallMet ? 'Met' : 'In Progress'
-                      }
-                    />
+                    <StatusLabel status={sufficiency.baggageSufficiency.status} />
                   </div>
                   <div className="mt-1 font-mono text-sm font-bold text-[#172B3A] tabular-nums">
-                    {sufficiency.baggageSufficiency
-                      ? `${sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / ${sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs`
-                      : 'N/A'}
+                    {sufficiency.baggageSufficiency.actualPieces.toLocaleString()} / {sufficiency.baggageSufficiency.finalRequiredPieces.toLocaleString()} pcs
                   </div>
                   <div className="mt-1 text-[11px] text-[#64748B]">
                     GM2 er:{' '}
-                    {sufficiency.baggageSufficiency?.achievedRelativeAccuracyPct !== null &&
-                    sufficiency.baggageSufficiency?.achievedRelativeAccuracyPct !== undefined
+                    {sufficiency.baggageSufficiency.achievedRelativeAccuracyPct !== null
                       ? `${sufficiency.baggageSufficiency.achievedRelativeAccuracyPct.toFixed(2)}%`
                       : 'N/A'}{' '}
-                    (limit ≤
-                    {sufficiency.baggageSufficiency?.targetRelativeAccuracyPct.toFixed(2) ?? '1.00'}%)
+                    (limit ≤{sufficiency.baggageSufficiency.targetRelativeAccuracyPct.toFixed(2)}%)
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-[#475569]">
+                    {sufficiency.baggageSufficiency.rationale}
+                  </div>
+                </div>
+              </div>
+
+              {/* A. Statistical Sufficiency vs B. Revised Standard-Mass Eligibility (Never Conflated) */}
+              <div className="mt-4 grid gap-3 lg:grid-cols-12 text-xs">
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 lg:col-span-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#10243A]">
+                      A. Survey Statistical Sufficiency
+                    </span>
+                    <StatusLabel status={sufficiency.statisticalSufficiency.status} />
+                  </div>
+                  <p className="mt-1.5 text-[11px] leading-relaxed text-[#334155]">
+                    {sufficiency.statisticalSufficiency.summary}
+                  </p>
+                  {sufficiency.statisticalSufficiency.outstandingStatisticalRequirements.length > 0 && (
+                    <ul className="mt-2 list-disc space-y-0.5 pl-4 text-[11px] text-[#64748B]">
+                      {sufficiency.statisticalSufficiency.outstandingStatisticalRequirements.map(
+                        (item, idx) => (
+                          <li key={idx}>{item}</li>
+                        )
+                      )}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 lg:col-span-8">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#10243A]">
+                      B. Revised Standard-Mass Eligibility (Separate Per Output)
+                    </span>
+                    <StatusLabel
+                      status={
+                        sufficiency.standardMassEligibility.anyRevisedMassEligible
+                          ? 'Candidates Eligible (Authority Pending)'
+                          : 'No Final Revised Mass Eligible'
+                      }
+                    />
+                  </div>
+                  <p className="mt-1 text-[11px] text-[#64748B]">
+                    {sufficiency.standardMassEligibility.authorityNotice}
+                  </p>
+                  <div className="mt-2.5 overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-[#E2E8F0] text-[#64748B]">
+                          <th className="py-1.5 pr-2 font-semibold">Output</th>
+                          <th className="py-1.5 pr-2 text-right font-semibold">Unrounded</th>
+                          <th className="py-1.5 pr-2 text-right font-semibold">Proposed / Prov.</th>
+                          <th className="py-1.5 pr-2 font-semibold">Eligibility</th>
+                          <th className="py-1.5 font-semibold">Rounding &amp; Missing Conditions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E2E8F0] tabular-nums">
+                        {[
+                          sufficiency.standardMassEligibility.allAdultMean,
+                          sufficiency.standardMassEligibility.maleMean,
+                          sufficiency.standardMassEligibility.femaleMean,
+                          sufficiency.standardMassEligibility.checkedBaggageMean,
+                          sufficiency.standardMassEligibility.ratioWeightedAllAdultMean,
+                        ].map((row) => (
+                          <tr key={row.key}>
+                            <td className="py-1.5 pr-2 font-medium text-[#10243A]">{row.label}</td>
+                            <td className="py-1.5 pr-2 text-right font-mono">
+                              {row.unroundedMeanKg !== null ? `${row.unroundedMeanKg.toFixed(3)} kg` : 'N/A'}
+                            </td>
+                            <td className="py-1.5 pr-2 text-right font-mono font-semibold text-[#2463A6]">
+                              {row.proposedStandardMassKg !== null
+                                ? `${row.key === 'checkedBaggageMean' ? row.proposedStandardMassKg.toFixed(1) : row.proposedStandardMassKg} kg`
+                                : row.provisionalEstimateKg !== null
+                                ? `${row.key === 'checkedBaggageMean' ? row.provisionalEstimateKg.toFixed(1) : row.provisionalEstimateKg} kg (Prov.)`
+                                : 'Unavailable'}
+                            </td>
+                            <td className="py-1.5 pr-2">
+                              <StatusLabel status={row.eligibilityStatus} />
+                            </td>
+                            <td className="py-1.5 text-[#475569]">
+                              <div>{row.roundingMethodology} · {row.regulatoryRef}</div>
+                              {row.missingConditions.length > 0 && (
+                                <div className="text-[10px] text-[#C74646]">
+                                  {row.missingConditions.join(' ')}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               </div>
@@ -901,19 +991,15 @@ export const StatisticalAnalysisPage: React.FC = () => {
                       Ratio-Weighted All-Adult Average ({sufficiency.allAdultRatioAssessment.ratioLabel})
                     </span>
                     <StatusLabel
-                      status={
-                        sufficiency.allAdultRatioAssessment.ratioWeightedStatus === 'Valid'
-                          ? 'Met'
-                          : sufficiency.allAdultRatioAssessment.ratioWeightedStatus === 'Provisional'
-                          ? 'Pending'
-                          : 'Not Available'
-                      }
+                      status={sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.eligibilityStatus}
                     />
                   </div>
                   <div className="mt-1.5 font-mono text-sm font-bold text-[#2463A6] tabular-nums">
                     {sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== null &&
                     sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg !== undefined
-                      ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg (rounded: ${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanRoundedKg} kg)`
+                      ? sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.proposedStandardMassKg !== null
+                        ? `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg (proposed: ${sufficiency.standardMassEligibility.ratioWeightedAllAdultMean.proposedStandardMassKg} kg)`
+                        : `${sufficiency.allAdultRatioAssessment.ratioWeightedAllAdultMeanUnroundedKg.toFixed(2)} kg (Provisional only — gender/ratio conditions incomplete)`
                       : 'Unavailable'}
                   </div>
                   <div className="mt-1 text-[11px] text-[#64748B] tabular-nums">
@@ -943,11 +1029,12 @@ export const StatisticalAnalysisPage: React.FC = () => {
                       status={
                         sufficiency.aircraftApplicability.applicableRuleSet === 'easa_aeroplane'
                           ? 'Verified'
-                          : 'Review Required'
+                          : 'Unverified / Source Validation'
                       }
                     />
                   </div>
                   <div className="mt-1.5 text-[11px] font-medium text-[#172B3A]">
+                    Category: <strong>{sufficiency.aircraftApplicability.aircraftCategory}</strong> ·{' '}
                     {sufficiency.aircraftApplicability.smallAeroplaneBandLabel}
                   </div>
                   <div className="mt-1 text-[11px] text-[#64748B]">
@@ -1529,7 +1616,7 @@ export const StatisticalAnalysisPage: React.FC = () => {
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-6">
                 <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
                   <div className="text-xs text-[#64748B]">Sample Size (Pieces)</div>
                   <div className="mt-1 font-mono text-xl font-bold text-[#172B3A] tabular-nums">
@@ -1537,10 +1624,22 @@ export const StatisticalAnalysisPage: React.FC = () => {
                   </div>
                 </div>
                 <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
-                  <div className="text-xs text-[#64748B]">Average Bag Weight</div>
+                  <div className="text-xs text-[#64748B]">Unrounded Mean</div>
                   <div className="mt-1 font-mono text-xl font-bold text-[#2463A6] tabular-nums">
-                    {fmtKg(bagStats.mean)}
+                    {fmtKg(bagStats.mean, 3)}
                   </div>
+                </div>
+                <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
+                  <div className="text-xs text-[#64748B]">Proposed Std Mass (0.5 kg)</div>
+                  <div className="mt-1 font-mono text-xl font-bold text-[#10243A] tabular-nums">
+                    {bagStats.mean !== null
+                      ? bagSurveyScope === 'active' &&
+                        sufficiency?.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg !== null
+                        ? `${sufficiency!.standardMassEligibility.checkedBaggageMean.proposedStandardMassKg!.toFixed(1)} kg`
+                        : `${roundCheckedBaggageMassKg(bagStats.mean).toFixed(1)} kg (Prov.)`
+                      : 'N/A'}
+                  </div>
+                  <div className="mt-0.5 text-[10px] text-[#64748B]">AMC2 nearest 0.5 kg</div>
                 </div>
                 <div className="rounded-lg border border-[#E2E8F0] bg-white p-4">
                   <div className="text-xs text-[#64748B]">Median Weight</div>
@@ -1564,6 +1663,31 @@ export const StatisticalAnalysisPage: React.FC = () => {
                   </div>
                 </div>
               </div>
+
+              {bagSurveyScope === 'active' && sufficiency && (
+                <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4 text-xs text-[#334155]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#10243A]">
+                      Checked-Baggage Rounding &amp; Regulatory Provenance
+                    </span>
+                    <StatusLabel status={sufficiency.baggageSufficiency.status} />
+                  </div>
+                  <div className="mt-1.5 grid gap-2 sm:grid-cols-3 text-[11px]">
+                    <div>
+                      <span className="text-[#64748B]">Rounding Methodology:</span>{' '}
+                      {sufficiency.baggageSufficiency.roundingMethodology}
+                    </div>
+                    <div>
+                      <span className="text-[#64748B]">Calculation Source:</span>{' '}
+                      {sufficiency.baggageSufficiency.calculationSource}
+                    </div>
+                    <div>
+                      <span className="text-[#64748B]">Regulatory Reference:</span>{' '}
+                      {sufficiency.baggageSufficiency.regulatoryRef}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               <div className="grid gap-6 lg:grid-cols-12">
                 <section className="rounded-lg border border-[#E2E8F0] bg-white p-5 lg:col-span-7">

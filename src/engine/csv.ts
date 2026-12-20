@@ -393,6 +393,132 @@ export function validateCsvImportRows(
   });
 }
 
+export interface CsvChunkProgress {
+  processed: number;
+  total: number;
+  pct: number;
+}
+
+export interface CsvChunkedValidationSummary {
+  validatedRows: CsvValidatedRow[];
+  validRows: CsvValidatedRow[];
+  quarantinedRows: CsvValidatedRow[];
+  duplicateCount: number;
+  warningCount: number;
+}
+
+/**
+ * Validates CSV rows asynchronously in non-blocking chunks while tracking exact
+ * duplicate counts and isolating invalid/quarantined rows from valid rows.
+ */
+export async function parseMeasurementCsvChunked(params: {
+  rows: string[][];
+  mapping: Record<number, CsvTargetField>;
+  surveyId: string;
+  existingIds: Set<string>;
+  defaultAircraftType: string;
+  registeredDeviceIds: Set<string>;
+  devices?: MeasurementDevice[];
+  chunkSize?: number;
+  onProgress?: (progress: CsvChunkProgress) => void;
+}): Promise<CsvChunkedValidationSummary> {
+  const {
+    rows,
+    mapping,
+    surveyId,
+    existingIds,
+    defaultAircraftType,
+    registeredDeviceIds,
+    devices,
+    chunkSize = 500,
+    onProgress,
+  } = params;
+
+  const validatedRows: CsvValidatedRow[] = [];
+  const seenBatchIds = new Set<string>();
+  const deviceMap = new Map((devices || []).map((d) => [d.deviceId, d]));
+  const total = rows.length;
+
+  for (let start = 0; start < total; start += chunkSize) {
+    const slice = rows.slice(start, start + chunkSize);
+    const chunkValidated = validateCsvImportRows(
+      slice,
+      mapping,
+      surveyId,
+      existingIds,
+      defaultAircraftType,
+      registeredDeviceIds,
+      devices
+    );
+
+    for (let offset = 0; offset < chunkValidated.length; offset++) {
+      const globalIdx = start + offset;
+      const item = chunkValidated[offset];
+      const fallbackId = `CSV-${surveyId.slice(-4)}-${String(globalIdx + 1).padStart(4, '0')}`;
+      const effectiveId =
+        item.raw.id?.trim() || fallbackId;
+      const updatedErrors = [...item.errors];
+      if (!item.raw.id?.trim()) {
+        item.parsed.id = fallbackId;
+      }
+      // Deduplicate across chunks using seenBatchIds (intra-chunk already checked above; catch cross-chunk)
+      if (!existingIds.has(effectiveId) && seenBatchIds.has(effectiveId)) {
+        const dupMsg = `Duplicate measurement ID '${effectiveId}'.`;
+        if (!updatedErrors.includes(dupMsg)) {
+          updatedErrors.push(dupMsg);
+        }
+      }
+      seenBatchIds.add(effectiveId);
+
+      // Refresh qualityStatus/exclusion cleanly if cross-chunk duplicate detected
+      const excluded = updatedErrors.length > 0;
+      const dev = item.parsed.deviceId ? deviceMap.get(item.parsed.deviceId) : undefined;
+      void dev;
+      validatedRows.push({
+        ...item,
+        rowIndex: globalIdx + 1,
+        errors: updatedErrors,
+        excluded,
+        parsed: {
+          ...item.parsed,
+          qualityStatus: updatedErrors.length > 0 ? 'Flagged' : item.warnings.length > 0 ? 'Warning' : 'Valid',
+          isFlagged: updatedErrors.length > 0 || item.warnings.length > 0,
+        },
+      });
+    }
+
+    const processed = Math.min(total, start + slice.length);
+    onProgress?.({
+      processed,
+      total,
+      pct: total === 0 ? 100 : Math.round((processed / total) * 100),
+    });
+
+    if (processed < total) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  if (total === 0) {
+    onProgress?.({ processed: 0, total: 0, pct: 100 });
+  }
+
+  const validRows = validatedRows.filter((r) => !r.excluded && r.errors.length === 0);
+  const quarantinedRows = validatedRows.filter((r) => r.errors.length > 0);
+  const duplicateCount = quarantinedRows.filter((r) =>
+    r.errors.some((e) => e.toLowerCase().includes('duplicate'))
+  ).length;
+  const warningCount = validatedRows.filter((r) => r.warnings.length > 0).length;
+
+  return {
+    validatedRows,
+    validRows,
+    quarantinedRows,
+    duplicateCount,
+    warningCount,
+  };
+}
+
 export function generatePassengerCsvTemplate(): string {
   const headers = [
     'Measurement ID',

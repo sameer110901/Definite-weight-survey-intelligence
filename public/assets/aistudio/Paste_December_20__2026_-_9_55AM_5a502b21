@@ -1,0 +1,1399 @@
+DEFINITE WEIGHT — SURVEY INTELLIGENCE ENGINE
+
+STAGE F.1: FINAL INTEGRITY CORRECTIONS, REGULATORY VALIDATION AND PERFORMANCE IMPROVEMENT
+
+1. YOUR ROLE
+
+Act as a senior aviation software architect, TypeScript/React developer, PostgreSQL security engineer, statistical systems engineer and software quality-assurance specialist.
+
+You are continuing development of the EXISTING Definite Weight Survey Intelligence Engine.
+
+The latest version has completed Stages F0–F7.
+
+The current reported baseline is:
+
+86 automated tests passed.
+
+Zero reported test failures.
+
+TypeScript validation passed.
+
+Production frontend and backend builds passed.
+
+All 10 application pages rendered successfully.
+
+Existing PDF reports, audit history and Smart Station simulator are preserved.
+
+Supabase live integration remains pending.
+
+Physical weighing-scale and scanner integration remains pending.
+
+Your task is to implement Stage F.1 to correct the remaining integrity, statistical, storage and efficiency issues.
+
+This is a controlled correction release.
+
+It is NOT a redesign, rebuild or replacement application.
+
+2. MOST IMPORTANT RULE: PROTECT THE 86 PASSING TESTS
+
+Before making changes:
+
+Inspect the entire current codebase.
+
+Confirm that you are working on the latest uploaded ZIP.
+
+Create a complete backup or restore point.
+
+Run the original test suite.
+
+Record every existing test and its result.
+
+Run lint and production builds.
+
+Save the baseline test report.
+
+Use the repository's Bun workflow:
+
+bun install --frozen-lockfile
+
+bun run test
+
+bun run lint
+
+bun run build
+
+Do not replace the existing test framework.
+
+Do not delete tests.
+
+Do not skip tests.
+
+Do not comment on failing tests.
+
+Do not weaken test expectations just to obtain a passing result.
+
+Do not reduce the existing test count.
+
+Do not replace real implementations with mocks just to make a test pass.
+
+You may correct an existing test assertion only when it is demonstrably inconsistent with an independently verified requirement. Explain the reason and add stronger boundary tests.
+
+In particular, the existing checked-baggage rounding assertion requires correction from whole-kilogram rounding to the applicable nearest-0.5-kg rule.
+
+After each implementation stage:
+
+Run the existing regression suite.
+
+Run new targeted tests.
+
+Check TypeScript.
+
+Check the production build.
+
+Record the results.
+
+The final project must preserve at least the original 86 test scenarios and add new coverage.
+
+If any existing regression test fails, stop and investigate before continuing.
+
+3. P0 — FIX ORGANIZATION SWITCH CONCURRENCY
+
+Primary files:
+
+src/store/useAppStore.tsx
+
+src/storage/orgSwitchController.ts
+
+src/storage/orgSwitchController.test.ts
+
+Current problem
+
+The organization-loading function waits for an existing save operation before incrementing its request sequence.
+
+This can create an ordering problem when two organization-switch requests are initiated while a save is still pending.
+
+The provider also maintains its own switching logic instead of using one fully shared, tested controller.
+
+Required architecture
+
+Create one authoritative organization-switch controller.
+
+It must coordinate:
+
+Switch intent.
+
+Pending save operations.
+
+Request cancellation or invalidation.
+
+Workspace visibility.
+
+Cloud hydration.
+
+Organization selection.
+
+Autosave.
+
+Revision state.
+
+Required execution sequence
+
+When an organization switch begins:
+
+Immediately register a new monotonically increasing switch-intent ID.
+
+This must happen BEFORE any await.
+
+Invalidate older loading requests.
+
+Prevent autosave for the old workspace from being assigned to the new organization.
+
+Resolve the user's unsaved-change decision.
+
+If the user chooses Save, save using the OLD organization ID and OLD revision.
+
+Wait for the confirmed save outcome.
+
+Clear or hide old organization data.
+
+Set the target organization to a loading state.
+
+Fetch the target organization workspace.
+
+Verify the authenticated membership.
+
+Verify the response organization ID.
+
+Apply the new workspace only if its switch-intent ID is still current.
+
+Only then enable target organization autosaving.
+
+Rapid-switch behavior
+
+Test:
+
+A → B.
+
+A → B → C.
+
+A → B → A.
+
+Two overlapping switch requests while a database save is pending.
+
+A switch while autosave is waiting in its debounce timer.
+
+A switch while an HTTP save is already in progress.
+
+A failed save before a switch.
+
+A failed target organization load.
+
+A switch after session expiry.
+
+The latest requested and authorized organization must win.
+
+A late response must never overwrite a newer organization state.
+
+Empty workspace
+
+When the destination organization has no snapshot:
+
+Display a genuinely empty workspace.
+
+Do not reuse the previous organization state.
+
+Do not import demo data.
+
+Do not silently migrate localStorage.
+
+Require explicit initialization or migration.
+
+Restrict initialization to authorized roles.
+
+Required acceptance tests
+
+Create integration tests against the actual AppProvider, not just its standalone controller.
+
+For every test, inspect the resulting organization ID and the actual workspace records.
+
+The core condition is:
+
+No data belonging to Organization A may be displayed, cached as active workspace data, or saved into Organization B.
+
+4. P0 — MAKE THE DATABASE AUDIT LOG AUTHORITATIVE
+
+Primary files:
+
+src/store/useAppStore.tsx
+
+src/server/supabaseWorkspace.ts
+
+server.ts
+
+supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql
+
+New additive Supabase migration files.
+
+Audit history UI and reporting components.
+
+Current problem
+
+The application currently has two audit-history representations:
+
+The embedded auditEvents array inside AppState and workspace snapshots.
+
+The dedicated PostgreSQL audit_events table.
+
+The database table has append-only protections, but the actual application mutations continue adding events to the embedded workspace array.
+
+There is no complete end-to-end integration making the dedicated table the authoritative source for the audit history displayed by the application.
+
+Also, the PostgreSQL permission function returns early for Administrators before applying the embedded audit-history immutability check.
+
+An Administrator must be able to manage the organization, but must not be able to rewrite historical audit evidence.
+
+Required design
+
+Make the dedicated PostgreSQL audit_events table the source of truth for production audit history.
+
+Retain the embedded auditEvents property only as a backward-compatibility layer and legacy historical archive until migration is verified.
+
+Do not allow the embedded snapshot to overwrite the authoritative event table.
+
+Audit event workflow
+
+Implement a secure server-side audit workflow.
+
+Requirements:
+
+Retrieve actor identity from the verified HttpOnly authentication session.
+
+Retrieve actor role from active organization membership.
+
+Retrieve organization identity from the authenticated organization context.
+
+Generate server-side UTC timestamps.
+
+Assign unique event IDs.
+
+Record entity ID and entity type.
+
+Record action type.
+
+Record relevant previous and new values.
+
+Record a meaningful action summary.
+
+Record correction and amendment references.
+
+Record a mandatory correction reason when applicable.
+
+Never trust client-supplied actor IDs or roles.
+
+Transactional integrity
+
+A successful business operation and its audit event must be committed together.
+
+Use a transactional database function or a server-side operation that guarantees that a successful mutation cannot occur without its required audit record.
+
+Do not simply make an independent best-effort audit API request after updating the workspace.
+
+If auditing fails, the protected operation must not silently complete without evidence.
+
+Do not allow browser clients to insert arbitrary fabricated audit messages.
+
+Derive audit events from validated domain operations or server-verified changes.
+
+Database security
+
+Preserve append-only INSERT behavior.
+
+Block UPDATE.
+
+Block DELETE.
+
+Apply immutable-history protection to all five roles, including Administrators.
+
+Ensure actor identity equals the actual authenticated user.
+
+Derive actor role from current membership.
+
+Restrict cross-organization reads and writes.
+
+Do not trust arbitrary action or metadata submitted by the browser.
+
+Remove unnecessary direct INSERT privileges if the new architecture uses a controlled server-side write operation.
+
+Historical migration
+
+Migrate the existing embedded audit records to audit_events.
+
+Preserve:
+
+Original event ID.
+
+Original timestamp.
+
+Original action.
+
+Original entity reference.
+
+Original summary.
+
+Available previous and new values.
+
+Where historical actor identity or role cannot be verified, mark the event as a legacy-imported record.
+
+Do not invent verified authority.
+
+Make the migration idempotent.
+
+Do not duplicate existing records if the migration is run twice.
+
+Audit UI
+
+Change the production audit-history interface to retrieve records from the authoritative audit table.
+
+Use pagination.
+
+Keep Demo mode functioning with its existing local audit events.
+
+Provide a clear indicator when historical records have not yet been migrated.
+
+Required adversarial tests
+
+Attempt:
+
+Administrator editing an old audit record.
+
+Administrator deleting an old audit record.
+
+Data Collector editing audit history.
+
+Data Analyst inserting a fabricated approval event.
+
+User inserting an event using another person's identity.
+
+User inserting an event for another organization.
+
+User creating a correction without a reason.
+
+User creating a correction without referencing the original event.
+
+Browser submitting a fabricated role.
+
+Database failure during an audited operation.
+
+All unauthorized mutations must fail.
+
+The final audit view must be consistent with the database.
+
+5. P0 — CORRECT CHECKED-BAGGAGE ROUNDING
+
+Primary files:
+
+src/engine/sampling.ts
+
+src/engine/statistics.ts
+
+src/engine/reporting.ts
+
+src/engine/pdfReport.ts
+
+src/engine/regulatory.test.ts
+
+Current problem
+
+roundCheckedBaggageMassKg() currently rounds to whole kilograms.
+
+The relevant EASA methodology specifies rounding resulting average checked-baggage mass values ​​to the nearest 0.5 kg.
+
+Required implementation
+
+Use the appropriate nearest-0.5-kg calculation:
+
+Math.round(unroundedKg * 2) / 2
+
+Validate that the input is finite and non-negative.
+
+Preserve full unrounded precision in calculation evidence.
+
+Only apply this rounding to the final proposed or revised checked-baggage standard mass.
+
+Do NOT round:
+
+Raw passenger measurements.
+
+Raw baggage measurements.
+
+Descriptive statistical averages.
+
+Standard deviations.
+
+Confidence intervals.
+
+Intermediate GM2 calculations.
+
+Keep passenger standard-mass rounding separate.
+
+Reporting
+
+Ensure the relevant reports display:
+
+Unrounded checked-baggage means.
+
+Rounded proposed checked-baggage standard mass.
+
+Rounding methodology.
+
+Calculation source.
+
+Regulatory reference.
+
+Tests
+
+Add tests for:
+
+19.00 kg.
+
+19.24 kg.
+
+19.25 kg.
+
+19.49 kg.
+
+19.50 kg.
+
+19.74 kg.
+
+19.75 kg.
+
+20.00 kg.
+
+Invalid negative and non-finite inputs.
+
+Correct the existing incorrect test assertion without reducing overall coverage.
+
+6. P0 — REMOVE FAIL-OPEN CHECKED-BAGGAGE SUFFICIENCY
+
+Primary file:
+
+src/engine/statistics.ts
+
+Current problem
+
+The current logic allows:
+
+baggageSufficiency === null
+
+to satisfy the checked-baggage condition, even when the survey type requires baggage data.
+
+A Checked Baggage Survey or Combined Passenger and Baggage Survey must never pass the regulatory gate because the baggage result was not supplied.
+
+Correct behavior
+
+Define the survey-type requirements explicitly.
+
+For Passenger Weight Survey:
+
+Baggage sufficiency is not mandatory.
+
+Do not fail the passenger survey because optional baggage data is absent.
+
+For Checked Baggage Survey:
+
+Checked baggage measurements are mandatory.
+
+Missing baggage input means INCOMPLETE.
+
+Fewer than the required pieces means NOT MET.
+
+Accuracy above the applicable target means NOT MET.
+
+For Combined Passenger and Baggage Survey:
+
+Passenger sufficiency is mandatory.
+
+Checked baggage sufficiency is mandatory.
+
+Both must pass their respective conditions.
+
+Never substitute missing measurements with an empty successful result.
+
+output
+
+Return an explicit status:
+
+NOT REQUIRED.
+
+NOT PROVIDED.
+
+INCOMPLETE.
+
+NOT MET.
+
+MET.
+
+REVIEW REQUIRED.
+
+Explain exactly why a result has its status.
+
+Tests
+
+Test all survey types with:
+
+undefined baggage measurements.
+
+Empty baggage array.
+
+One valid observation.
+
+1,999 observations.
+
+2,000 observations.
+
+Enough records but insufficient GM2 accuracy.
+
+Enough records and sufficient GM2 accuracy.
+
+Excluded and invalid baggage records.
+
+A missing required dataset must always fail closed.
+
+7. P0 — SEPARATE SURVEY SUFFICIENCY FROM STANDARD-MASS ELIGIBILITY
+
+Primary files:
+
+src/engine/statistics.ts
+
+src/engine/sampling.ts
+
+src/pages/StatisticalAnalysisPage.tsx
+
+src/pages/SamplingPlannerPage.tsx
+
+src/engine/pdfReport.ts
+
+The current application needs two distinct outcomes.
+
+A. Survey statistical sufficiency
+
+This determines whether the collected survey meets the applicable statistical sampling and accuracy requirements.
+
+B. Revised standard-mass eligibility
+
+This determines whether the application has enough verified evidence to calculate and propose a revised standard-mass value.
+
+Do not confuse the two.
+
+For example, a survey might meet an all-adult statistical target but not have sufficient male and female data to calculate a defensible ratio-standardized all-adult mass.
+
+In such a case:
+
+Display the statistical outcome accurately.
+
+Mark the ratio-standardized mass as provisional or unavailable.
+
+Do not show a final valid revised standard mass.
+
+Explain the outstanding gender-specific requirements.
+
+EASA regulatory logic
+
+Verify the exact currently applicable AMC/GM methodology.
+
+Preserve distinct outputs for:
+
+All-adult mean.
+
+Male mean.
+
+Female mean.
+
+Checked-baggage means.
+
+Ratio-weighted all-adult mean.
+
+Require the relevant sampling and accuracy conditions for whichever revised mass is being proposed.
+
+Do not automatically require gender-specific targets for an unrelated descriptive analysis.
+
+Do not automatically approve a proposed revised mass.
+
+8. P1 — ALTERNATIVE MALE/FEMALE RATIO: VERIFY REAL FLIGHT-LEVEL EVIDENCE
+
+Primary file:
+
+src/engine/statistics.ts
+
+Current problem
+
+The existing alternative-ratio branch can derive flight-level distributions from sampled passenger measurements and mark that evidence verified.
+
+A sample of weighed passengers is not necessarily the complete male/female passenger population for each flight.
+
+It must not automatically count as validated flight-level ratio evidence.
+
+Required evidence model
+
+Introduce explicit evidence types:
+
+Complete flight manifest or passenger-category census.
+
+Verified full-flight operational count.
+
+Sampled survey observations.
+
+Manually entered estimate.
+
+Other documented source.
+
+Only the appropriate complete and verified flight-level evidence should be eligible to demonstrate the alternative-ratio GM3 requirement.
+
+Sampled survey records may be used for diagnostic comparisons, but not automatically as a complete-flight passenger ratio.
+
+Evidence requirements
+
+For every imported flight:
+
+Unique flight-instance ID.
+
+Date.
+
+Flight number.
+
+Route.
+
+Direction.
+
+Actual adult male count.
+
+Actual adult female count.
+
+Total count.
+
+Source reference.
+
+Import checksum.
+
+Import timestamp.
+
+Completeness status.
+
+Reviewer validation.
+
+Data coverage notes.
+
+Check that male count plus female count matches the relevant sexed-adult population.
+
+Check for duplicates.
+
+Check for incomplete flight records.
+
+Check for missing identifiers.
+
+100-flight and 84% assessment
+
+Verify the current applicable GM3 wording and calculations.
+
+The alternative ratio must be supported by at least 100 representative flights and meet the applicable 84% conservative-ratio requirement.
+
+Document the percentile calculation method.
+
+Use one documented quantile convention consistently.
+
+Do not silently round percentile values ​​before performing the conservative comparison.
+
+Do not allow a manually entered percentile or flight count to produce verified status.
+
+The evidence must be traceable to source records.
+
+Require reviewer approval and clearly identify operator or competent-authority approval as pending where applicable.
+
+9. P1 — FIX FLIGHT CLUSTER ANALYSIS
+
+Primary file:
+
+src/engine/statistics.ts
+
+Current problem
+
+buildClusterAssessment() currently groups observations using flightNumber alone.
+
+The application already has calculateFlightInstanceId() incorporating flight date, flight identifier, route and direction.
+
+The two methods must be consistent.
+
+Required implementation
+
+Use the canonical flight-instance identifier across:
+
+Passenger clustering.
+
+Checked-baggage clustering.
+
+Distinct flight counts.
+
+Representativeness assessment.
+
+Alternative ratio diagnostics.
+
+A flight with the same number on two separate dates must count as two distinct flight instances.
+
+The same flight number operating on different route or direction records must be handled correctly.
+
+Do not group all missing flight identifiers into one artificially shared flight.
+
+Track missing identifiers separately.
+
+Make the cluster assessment use the actual eligible observation rows, not synthetic empty objects or only a fallback distinct-flight count.
+
+Do not invent a cluster-adjusted confidence interval.
+
+Continue disclosing that current statistical confidence intervals and GM2 calculations are unadjusted for intra-flight correlation.
+
+Tests
+
+Test:
+
+Same number on different dates.
+
+Same number on different routes.
+
+Same date and flight ID.
+
+Missing flight ID.
+
+Different directions.
+
+Multiple baggage records on one flight.
+
+Passenger records spread across multiple flights.
+
+High-concentration flights.
+
+10. P1 — FIX AIRCRAFT CATEGORY APPLICABILITY
+
+Primary files:
+
+src/types/domain.ts
+
+src/engine/statistics.ts
+
+src/engine/sampling.ts
+
+Survey creation and editing pages.
+
+Current problem
+
+The sample sufficiency calculation currently passes the literal aircraft category airplane.
+
+This is unsafe when the actual aircraft category is not known or verified.
+
+Required implementation
+
+Introduce an explicit aircraft category field.
+
+Minimum support:
+
+Aeroplane.
+
+Helicopter.
+
+Other / Not supported.
+
+Unknown / Unverified.
+
+For existing surveys:
+
+Migrate using a documented mapping.
+
+Do not assume every aircraft is an aircraft solely because it has an aircraft-type description.
+
+Require confirmation where the category cannot be reliably determined.
+
+Use aircraft-specific CAT.POL.MAB.100(e) calculations only when the aircraft is classified appropriately.
+
+If the category is unknown:
+
+Continue general descriptive statistics.
+
+Display aircraft applicability as UNVERIFIED.
+
+Block aircraft-specific revised standard-mass approval.
+
+Do not silently apply aircraft thresholds.
+
+Do not implement unverified helicopter or other-aircraft rules.
+
+11. P1 — FIX WORKSPACE SNAPSHOT SIZE
+
+Primary files:
+
+server.ts
+
+src/server/supabaseWorkspace.ts
+
+src/storage/workspaceRepository.ts
+
+docs/DATABASE_NORMALIZATION_PATH.md
+
+Current problem
+
+The current JSON snapshot approach produces these measured sizes:
+
+Passenger measurements
+
+Snapshot size
+
+2,000
+
+2.45 MB
+
+10,000
+
+8.71 MB
+
+50,000
+
+38.84 MB
+
+The current Express workspace JSON limit is 2 MB.
+
+Therefore, even the 2,000-record baseline exceeds the configured request limit.
+
+Immediate correction
+
+Inspect:
+
+Express parser limit.
+
+Supabase/PostgREST limits.
+
+Hosting/proxy request limits.
+
+Database RPC payload restrictions.
+
+Application rate limits.
+
+For a controlled interim pilot, implement a bounded workspace payload limit sufficient for the measured 10,000-record dataset (approximately 8.71 MB), subject to verifying all upstream platform limits.
+
+A 12 MB workspace request ceiling may be used if it is compatible with the complete deployment path.
+
+Do not increase the general API or station telemetry payload limits unnecessarily.
+
+Retain validation and rate limiting.
+
+Do not allow unbounded JSON payload sizes.
+
+Longer-term efficient storage
+
+Prepare an additive PostgreSQL normalization migration for:
+
+Passenger measurements.
+
+Checked-baggage measurements.
+
+Surveys.
+
+Sampling plans.
+
+Devices.
+
+Calibration records.
+
+Quality issues.
+
+Audit events.
+
+Calculation runs.
+
+Reports.
+
+Use organization-scoped tables and RLS.
+
+Implement paginated measurement retrieval.
+
+Support controlled batch inserts and updates.
+
+Maintain the existing AppState interface through a repository adapter.
+
+Migration safety
+
+Use an expand and contract approach:
+
+Create new tables through an additive migration.
+
+Backfill from the current snapshot.
+
+Verify row counts.
+
+Verify mass totals.
+
+Verify record identifiers.
+
+Verify organization relationships.
+
+Enable shadow writes.
+
+Compare snapshot and relational results.
+
+Switch reads only after parity is proven.
+
+Retain a rollback strategy.
+
+Do not delete or deprecate the existing snapshot before the new architecture has passed all verification.
+
+If full normalization is too large for this correction release, complete the bounded interim payload fix and deliver the detailed normalization implementation plan separately.
+
+Do not claim 50,000-record production readiness while relying on a 38.84 MB full-workspace snapshot.
+
+12. P2 — IMPROVE CALCULATION AND REPORTING EFFICIENCY
+
+Use the existing performance architecture as the starting point.
+
+Preserve the existing:
+
+Per-survey memoisation.
+
+Stable array references.
+
+Incremental calculations.
+
+Lazy page loading.
+
+Bundle splitting.
+
+Existing chart and report components.
+
+Do not replace these optimizations.
+
+Improve efficiency through:
+
+A. Selective recalculation
+
+When one measurement changes:
+
+Recalculate only its affected survey.
+
+Invalidate only dependent statistics.
+
+Avoid recalculating unrelated surveys.
+
+B. Dataset versioning
+
+Assign a dataset revision or checksum to each survey.
+
+Cache statistical results using:
+
+Survey ID.
+
+Dataset revision.
+
+Methodology version.
+
+Sampling plan version.
+
+Eligibility engine version.
+
+Invalidate the cache when any relevant input changes.
+
+C. CSV imports
+
+Improve large-file imports through:
+
+Chunky parsing.
+
+Progress indicators.
+
+Duplicate detection.
+
+Validation summaries.
+
+Safe batch persistence.
+
+Transactional rollback for failed imports.
+
+Do not lose valid records because an unrelated row contains an error.
+
+D. Large reports
+
+Avoid synchronous heavy report generation for large surveys.
+
+Design background report generation with:
+
+Job IDs.
+
+Processing status.
+
+Progress.
+
+Failure reason.
+
+Download available.
+
+Immutable calculation-run references.
+
+Do not introduce an additional background-job system unless it is actually needed and maintainable.
+
+E. Database efficiency
+
+Use indexes for common queries involving:
+
+Organization ID.
+
+Survey ID.
+
+Measurement date.
+
+Flight instance ID.
+
+Device ID.
+
+Use organization-scoped composite foreign keys where appropriate.
+
+Keep RLS efficient and test query plans.
+
+Do not add indexes without checking their usefulness.
+
+13. P2 — REGULATORY SOURCE AND METHODOLOGY VERSIONING
+
+Before modifying regulatory calculations, inspect the latest available official sources.
+
+Check:
+
+Current EASA Air Operations rules.
+
+AMC2 CAT.POL.MAB.100(e).
+
+GM2 CAT.POL.MAB.100(e).
+
+GM3 CAT.POL.MAB.100(e).
+
+Any applicable amendments or implementing regulations published after EASA Easy Access Rules Revision 24 of March 2026.
+
+In particular, check the scope and applicability of Commission Implementing Regulation (EU) 2026/2758 listed on the EASA Air Operations page on 17 December 2026.
+
+Do not assume that every new regulation changes passenger-survey methodology.
+
+Create a regulatory-source register containing:
+
+Source title.
+
+Reference.
+
+Version or revision.
+
+Publication date.
+
+Effective date, where applicable.
+
+Applicable software calculation.
+
+Verification date.
+
+Reviewer.
+
+Outstanding interpretation questions.
+
+Preserve historical methodology snapshots.
+
+Do not silently change historical calculation results when a regulatory reference is updated.
+
+Do not claim EASA approval or certification.
+
+14. REQUIRED TESTING
+
+Keep the 86 existing test scenarios.
+
+Add regression coverage for every change.
+
+Organization isolation
+
+Rapid A/B/C switching.
+
+Pending save followed by switching.
+
+Empty organization.
+
+Failed workspace load.
+
+Old request resolving late.
+
+Autosave cancellation.
+
+Session expires.
+
+Cross-organization state contamination.
+
+Audit history
+
+All-role append-only enforcement.
+
+Administrator modification attempt.
+
+Administrator deletion attempt.
+
+Direct client audit insertion.
+
+Actor impersonation.
+
+Role spoofing.
+
+Cross-organization event.
+
+Duplicate historical migration.
+
+Business operation without audit record.
+
+Audit database failure.
+
+Checked-baggage rounding
+
+Half-kilogram boundaries.
+
+Unrounded source preservation.
+
+PDF and report outputs.
+
+Invalid values.
+
+Baggage sufficiency
+
+All three survey types.
+
+Missing dataset.
+
+Empty dataset.
+
+1,999 and 2,000 pieces.
+
+Accuracy below and above 1%.
+
+Invalid and excluded records.
+
+Statistical sufficiency
+
+All-adult.
+
+Male.
+
+Female.
+
+Ratio-weighted average.
+
+Provisional ratio result.
+
+Unavailable ratio result.
+
+Alternative ratio evidence.
+
+Required versus optional gender targets.
+
+Flight representativeness
+
+Duplicate flight number on separate dates.
+
+Different routes.
+
+Direction.
+
+Missing flight references.
+
+Unique flight instances.
+
+Cluster concentration.
+
+Baggage flight distribution.
+
+Aircraft applicability
+
+Aeroplane.
+
+Helicopter.
+
+Other.
+
+Unknown.
+
+Legacy survey migration.
+
+Large survey performance
+
+2,000 records.
+
+10,000 records.
+
+50,000 synthetic records.
+
+Test actual request sizes as well as calculation time.
+
+Never claim that a larger dataset has passed a production storage test merely because the statistics engine handles it quickly.
+
+15. REGRESSION AND BROWSER TESTING
+
+After implementation, run:
+
+bun install --frozen-lockfile
+
+bun run test
+
+bun run lint
+
+bun run build
+
+Perform production smoke testing.
+
+Perform browser regression across all 10 pages:
+
+Overview.
+
+Survey Projects.
+
+Sampling Planner.
+
+Data Collection.
+
+Smart Station.
+
+Data Quality.
+
+Statistical Analysis.
+
+Compliance & Evidence.
+
+Reports.
+
+Settings.
+
+Verify:
+
+No unexpected console errors.
+
+No broken routes.
+
+No missing components.
+
+No broken PDF exports.
+
+No lost survey records.
+
+No failed organization transitions.
+
+No broken demo mode.
+
+No authentication tokens in localStorage.
+
+All old and new tests pass.
+
+16. DELIVERY REQUIREMENTS
+
+Implement the work in stages.
+
+F.1.0 — Baseline and backup
+
+Record current test results and create a restore point.
+
+F.1.1 — Organization-switch reliability
+
+Complete provider integration and concurrency tests.
+
+F.1.2 — Audit system integration
+
+Make the dedicated database audit ledger authoritative and append-only.
+
+F.1.3 — Regulatory result integrity
+
+Correct rounding, baggage fail-open logic and standard mass eligibility gates.
+
+F.1.4 — Flight and alternative ratio evidence
+
+Improve flight identification, population evidence and cluster diagnostics.
+
+F.1.5 — Aircraft applicability
+
+Introduce validated aircraft category handling.
+
+F.1.6 — Storage efficiency
+
+Fix the immediate request-size problem and complete the safe normalization work.
+
+F.1.7 — Final verification
+
+Run the complete regression suite and update the release documentation.
+
+At the end of each stage, provide:
+
+Files changed.
+
+What was corrected.
+
+Existing functionality preserved.
+
+New tests added.
+
+Original test results.
+
+New test results.
+
+Build results.
+
+Database migration status.
+
+Manual setup required.
+
+Remaining limitations.
+
+Do not continue to the next stage if a critical regression occurs.
+
+17. DEFINITION OF DONE
+
+The release is complete only when:
+
+Organization switching is race-safe.
+
+Cross-organization data isolation is verified.
+
+Production audit history comes from the authoritative database ledger.
+
+No role can rewrite historical audit records.
+
+Checked baggage rounding is correct.
+
+Missing required baggage data fails regulatory assessment.
+
+Statistical sufficiency and revised standard-mass eligibility are distinct.
+
+Alternative ratios require proper representative flight-level evidence.
+
+Cluster analysis uses actual flight-instance identifiers.
+
+Aircraft rules are only applied to a verified applicable category.
+
+The workspace storage limit supports the intended pilot size.
+
+Relational storage migration has a validated compatibility and rollback plan.
+
+The original 86 test scenarios remain covered.
+
+New tests are added for every corrected defect.
+
+All executable regression tests pass.
+
+No false claims are made about live database, physical hardware or regulatory approval.
+
+FINAL DIRECTIVE
+
+Do not make the application visually more complicated.
+
+Do not add unrelated modules.
+
+Do not install large numbers of new dependencies.
+
+Do not replace the existing architecture unless a documented technical reason requires it.
+
+Prioritize reliable calculations, secure organization separation, traceable records and efficient data handling.
+
+The objective is to produce the next stable release of Definite Weight without sacrificing the 86 reported passing test scenarios.
+
+Preserve the working application. Fix the confirmed defects. Improve efficiency carefully. Verify every change.

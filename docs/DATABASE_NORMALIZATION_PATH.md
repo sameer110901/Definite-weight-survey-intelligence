@@ -1,6 +1,6 @@
-# Stage F6 — Performance Profile, Targets & Database Normalisation Plan
+# Stage F6 / F.1.6 — Performance Profile, Interim 12 MB Cap & Normalised PostgreSQL Migration Runbook
 
-> **Status:** Design and migration plan only. The application remains on the versioned `workspace_snapshots` JSONB store (`supabase/migrations/202612180001_initial_schema.sql` through `202612190001_stage_f2_rbac_and_audit_hardening.sql`) for controlled validation trials. No live database schema migration is executed in Stage F6.
+> **Status:** Expand-contract normalised DDL is prepared in `supabase/migrations/202612200002_stage_f1_normalized_tables.sql` (`workspace_snapshots` remains the active runtime store during Stage F.1 trials). No live Supabase SQL migration execution is claimed in this repository. `202612190001_stage_f2_rbac_and_audit_hardening.sql` and `202612200001_stage_f1_authoritative_audit.sql` remain intact.
 
 ---
 
@@ -14,8 +14,9 @@ Measured in Bun (`v1.4.5`, Linux x64) against the production pure engines (`eval
 | **10,000** | 202.01 ms | 91.96 ms | 24.66 ms | **318.63 ms** | 126.96 ms | **8.71 MB** | 18.8 MB | **138.22 ms** (0.50 MB CSV) |
 | **50,000** | 831.77 ms | 408.78 ms | 73.30 ms | **1,313.85 ms** | 606.31 ms | **38.84 MB** | 209.3 MB | **542.68 ms** (2.50 MB CSV) |
 
-### Key Finding
-**`workspace_snapshots` JSON payload exceeds the current `2 MB` Express JSON limit at `n = 2,000` passenger measurements (`2.45 MB`).** Pure client-side engine math scales near-linearly and stays fast even at 10,000 rows (`~319 ms`), while full-snapshot JSON transport and memory growth become the primary scaling bottleneck beyond ~1,500 rows per organisation.
+### Interim `12 MB` Snapshot Ceiling vs. Normalised PostgreSQL Storage
+- **`/api/workspace*` Express parser limit raised to `12 MB`** (while keeping telemetry and general `/api/*` endpoints strictly capped at `256 KB`), enabling clean `~2,000`–`~10,000` record workspaces (`2.45 MB` – `8.71 MB`) over HTTP `PUT` / `GET`.
+- **`50,000` records (`~38.84 MB`) explicitly EXCEED the `12 MB` interim JSON snapshot ceiling** and return `HTTP 413`. Operators scaling beyond ~10,000–12,000 records per workspace **must** execute the normalised table rollout (`supabase/migrations/202612200002_stage_f1_normalized_tables.sql`) rather than relying on JSON snapshots.
 
 ---
 
@@ -91,16 +92,17 @@ Every table below is strictly scoped by `organisation_id UUID NOT NULL REFERENCE
 
 ## 4. Transactional Migration Plan & Data Integrity Checks
 
-### Phased Rollout (Zero Downtime, Reversible)
-1. **Phase A — Schema deploy & shadow tables:** Apply a future additive migration creating tables 1–8 and 10–11 with RLS, append-only triggers, and least-privilege grants. Existing `workspace_snapshots` remains authoritative.
-2. **Phase B — Backfill script (dry-run first):** Parse each organisation's latest `workspace_snapshots.payload` inside a single SQL transaction per organisation, preserving every existing ID (`survey.id`, `measurement.id`, `device.deviceId`, `calibration.id`, `report.id`, `audit.id`).
-3. **Phase C — Dual-write verification:** Enable dual-writes from transactional RPCs (`append_passenger_measurement`, `record_measurement_amendment`, `create_calculation_run`) while keeping read comparisons running in shadow mode.
-4. **Phase D — Read cutover & snapshot deprecation:** Switch UI pages to paginated endpoints (`?surveyId=...&limit=200&cursor=...`) and retire full-workspace snapshot writes while retaining archived snapshots for rollback.
+### Phased Expand-Contract Rollout & Rollback Runbook (Zero Downtime, Reversible)
+1. **Phase A — Expand schema & shadow tables:** Apply additive migration `supabase/migrations/202612200002_stage_f1_normalized_tables.sql` creating all normalised entities (`surveys`, `sampling_plans`, `devices`, `calibration_records`, `passenger_measurements`, `baggage_measurements`, `quality_issues`, `calculation_runs`, `reports`, aligned `audit_events` indexes) with RLS and least-privilege grants. Existing `workspace_snapshots` and `202612190001_stage_f2_rbac_and_audit_hardening.sql` remain intact and authoritative.
+2. **Phase B — Idempotent backfill:** Run `SELECT public.backfill_workspace_to_normalized('<org_id>');` inside PostgreSQL (`service_role`), preserving every client ID (`survey.id`, `measurement.id`, `device.deviceId`, `calibration.id`, `report.id`).
+3. **Phase C — Parity & shadow-write verification:** Run `SELECT * FROM public.verify_normalized_parity('<org_id>');` and confirm `parity_passed = true` (matching row counts, passenger mass sums, baggage mass sums, and `cross_org_fk_violations = 0`) before enabling shadow writes.
+4. **Phase D — Read cutover & rollback path:** Switch UI endpoints to paginated survey queries (`?surveyId=...&limit=200&cursor=...`). **Rollback:** Because `202612200002` is purely additive, rolling back read cutover simply reverts read endpoints to `workspace_snapshots` without dropping any existing rows.
 
-### Mandatory Post-Backfill Integrity Checks
-- **Row-count parity:** For every `organisation_id`, table counts for `surveys`, `passenger_measurements`, `baggage_measurements`, `measurement_devices`, `calibration_records`, `reports`, and `audit_events` must match the JSONB array lengths in `workspace_snapshots.payload`.
-- **Mass-sum parity:** `SUM(measured_mass_kg)` and `SUM(original_mass_kg)` in `passenger_measurements` and `SUM(weight_kg)` in `baggage_measurements` must equal the snapshot sums to `0.00 kg`.
-- **Checksum parity:** Recompute deterministic SHA-256 over canonically sorted measurement IDs and masses per survey and verify equality with `workspace_snapshots.checksum_sha256` / `calculation_runs.input_dataset_checksum_sha256`.
-- **Foreign-key & tenant isolation check:** Verify zero rows reference a `survey_id` or `device_id` belonging to a different `organisation_id`.
-- **Historical immutability check:** Verify `UPDATE`/`DELETE` attempts on `audit_events` and `measurement_amendment_events` fail with permission/trigger errors for authenticated roles.
+### Mandatory Post-Backfill Integrity Checks (`verify_normalized_parity`)
+- **Row-count parity:** For every `organisation_id`, table counts for `surveys`, `passenger_measurements`, `baggage_measurements`, `devices`, `calibration_records`, and `reports` match the JSONB array lengths in `workspace_snapshots.payload`.
+- **Mass-sum parity:** `SUM(measured_mass_kg)` in `passenger_measurements` and `SUM(weight_kg)` in `baggage_measurements` equal snapshot sums rounded to `0.01 kg`.
+- **Checksum parity:** Recompute deterministic SHA-256 over canonically sorted measurement IDs and masses per survey and verify equality with `workspace_snapshots.checksum_sha256` / `calculation_runs.input_checksum_sha256`.
+- **Foreign-key & tenant isolation check:** `cross_org_fk_violations = 0` ensures zero rows reference a `survey_id` or `device_id` belonging to a different `organisation_id`.
+- **Historical immutability check:** Verify `UPDATE`/`DELETE` attempts on `audit_events` and `calculation_runs` fail with permission/trigger errors.
 - **Privacy check:** Confirm zero passenger names, PNRs, passport numbers, or raw BCBP strings exist in any migrated column or JSONB payload.
+

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -35,7 +35,7 @@ import {
   exportMeasurementsToCsv,
   generatePassengerCsvTemplate,
   parseCsvText,
-  validateCsvImportRows,
+  parseMeasurementCsvChunked,
 } from '../engine/csv';
 import { StatusLabel } from '../components/InfoTooltip';
 
@@ -144,7 +144,10 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
   const [csvRows, setCsvRows] = useState<string[][]>([]);
   const [csvMapping, setCsvMapping] = useState<Record<number, CsvTargetField>>({});
   const [csvValidated, setCsvValidated] = useState<CsvValidatedRow[]>([]);
+  const [csvProgress, setCsvProgress] = useState<{ processed: number; total: number; pct: number } | null>(null);
+  const [csvDuplicateCount, setCsvDuplicateCount] = useState(0);
   const [csvError, setCsvError] = useState('');
+  const csvValidationSeqRef = useRef(0);
 
   // Record Inspector & Editor Modal
   const [selectedRecord, setSelectedRecord] = useState<PassengerMeasurement | null>(null);
@@ -398,28 +401,39 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
     runCsvValidation(parsed.rows, autoMap, csvSurveyId);
   };
 
-  const runCsvValidation = (
+  const runCsvValidation = async (
     rows: string[][],
     mapping: Record<number, CsvTargetField>,
     targetSurveyId: string
   ) => {
+    const reqSeq = ++csvValidationSeqRef.current;
     const existingIds = new Set(state.passengerMeasurements.map((m) => m.id));
     const regDevices = new Set(state.devices.map((d) => d.deviceId));
     const srv = state.surveys.find((s) => s.id === targetSurveyId);
-    const validated = validateCsvImportRows(
+    setCsvProgress({ processed: 0, total: rows.length, pct: 0 });
+    const summary = await parseMeasurementCsvChunked({
       rows,
       mapping,
-      targetSurveyId,
+      surveyId: targetSurveyId,
       existingIds,
-      srv?.aircraftType || 'A350-900',
-      regDevices,
-      state.devices
-    );
-    setCsvValidated(validated);
+      defaultAircraftType: srv?.aircraftType || 'A350-900',
+      registeredDeviceIds: regDevices,
+      devices: state.devices,
+      chunkSize: 500,
+      onProgress: (p) => {
+        if (csvValidationSeqRef.current === reqSeq) {
+          setCsvProgress(p);
+        }
+      },
+    });
+    if (csvValidationSeqRef.current !== reqSeq) return;
+    setCsvValidated(summary.validatedRows);
+    setCsvDuplicateCount(summary.duplicateCount);
   };
 
   const handleImportValidCsv = () => {
     const toImport = csvValidated.filter((r) => !r.excluded && r.errors.length === 0);
+    const quarantinedCount = csvValidated.filter((r) => r.errors.length > 0).length;
     if (toImport.length === 0) {
       setCsvError('No valid non-excluded rows available to import.');
       return;
@@ -461,8 +475,14 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
     setCsvHeaders([]);
     setCsvRows([]);
     setCsvValidated([]);
+    setCsvProgress(null);
+    setCsvDuplicateCount(0);
     setTab('records');
-    showToast(`Imported ${records.length} validated passenger records from ${csvFileName}.`);
+    showToast(
+      `Imported ${records.length} valid record(s) from ${csvFileName}${
+        quarantinedCount > 0 ? ` (${quarantinedCount} invalid/duplicate row(s) quarantined).` : '.'
+      }`
+    );
   };
 
   const openInspector = (rec: PassengerMeasurement) => {
@@ -1423,25 +1443,53 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
               </div>
 
               <div>
+                {csvProgress && csvProgress.processed < csvProgress.total && (
+                  <div className="mb-3 rounded border border-blue-200 bg-[#EAF2FA] p-3 text-xs text-[#10243A]">
+                    <div className="flex items-center justify-between font-medium">
+                      <span>
+                        Chunked CSV validation in progress ({csvProgress.processed.toLocaleString()} /{' '}
+                        {csvProgress.total.toLocaleString()} rows)
+                      </span>
+                      <span className="font-mono">{csvProgress.pct}%</span>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white">
+                      <div
+                        className="h-full bg-[#2463A6] transition-all"
+                        style={{ width: `${csvProgress.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-[#172B3A]">
                     Validation Preview:{' '}
                     <span className="text-[#16845B]">
-                      {csvValidated.filter((r) => !r.excluded && r.errors.length === 0).length} ready
+                      {csvValidated.filter((r) => !r.excluded && r.errors.length === 0).length} valid ready
                     </span>{' '}
                     ·{' '}
                     <span className="text-[#C74646]">
-                      {csvValidated.filter((r) => r.errors.length > 0).length} with errors
+                      {csvValidated.filter((r) => r.errors.length > 0).length} quarantined
                     </span>
+                    {csvDuplicateCount > 0 && (
+                      <span className="text-[#D98B20]"> ({csvDuplicateCount} duplicates)</span>
+                    )}
                   </span>
                   <button
                     type="button"
                     onClick={handleImportValidCsv}
-                    className="rounded-md bg-[#16845B] px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+                    disabled={Boolean(csvProgress && csvProgress.processed < csvProgress.total)}
+                    className="rounded-md bg-[#16845B] px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                   >
                     Import Valid Records
                   </button>
                 </div>
+
+                {csvValidated.length > 250 && (
+                  <p className="mb-2 text-[11px] text-[#64748B]">
+                    Showing first 250 of {csvValidated.length.toLocaleString()} validated rows in preview; all non-quarantined valid rows will be imported.
+                  </p>
+                )}
 
                 <div className="overflow-x-auto rounded border border-[#E2E8F0]">
                   <table className="w-full min-w-[820px] border-collapse text-left text-xs">
@@ -1458,7 +1506,7 @@ export const DataCollectionPage: React.FC<{ initialTab?: 'records' | 'add' | 'cs
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#E2E8F0]">
-                      {csvValidated.map((row) => (
+                      {csvValidated.slice(0, 250).map((row) => (
                         <tr key={row.rowIndex} className={row.excluded ? 'bg-red-50/40' : ''}>
                           <td className="px-3 py-2 font-mono">{row.rowIndex}</td>
                           <td className="px-3 py-2 font-mono">{row.parsed.id}</td>

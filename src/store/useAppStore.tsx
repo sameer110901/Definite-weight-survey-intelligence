@@ -58,6 +58,8 @@ import {
 import {
   canCreateInitialWorkspace,
   createEmptyOrganisationWorkspace,
+  OrgSwitchController,
+  type OrgSwitchSnapshot,
   type UnsavedSwitchStrategy,
   type WorkspaceViewState,
 } from '../storage/orgSwitchController';
@@ -386,18 +388,39 @@ export function migrateAppState(rawInput: unknown): AppState {
     ? raw.settings!.methodologyProfiles.map(migrateMethodologyConfig)
     : DEFAULT_METHODOLOGY_PROFILES.map((p) => ({ ...p }));
 
-  const migratedSurveys: Survey[] = raw.surveys.map((s) => ({
-    ...s,
-    methodologyVersion:
-      s.methodologyVersion === 'EASA-AMC-2026.1'
-        ? migratedMethodology.version
-        : s.methodologyVersion || migratedMethodology.version,
-    methodologySnapshot: s.methodologySnapshot
-      ? migrateMethodologyConfig(s.methodologySnapshot)
-      : { ...migratedMethodology },
-    requireVerifiedCalibration:
-      typeof s.requireVerifiedCalibration === 'boolean' ? s.requireVerifiedCalibration : true,
-  }));
+  let unconfirmedAircraftCategories = 0;
+  const migratedSurveys: Survey[] = raw.surveys.map((s) => {
+    const rawCategory = (s as Survey & { aircraftCategory?: string }).aircraftCategory;
+    const isRecognizedCategory =
+      rawCategory === 'aeroplane' ||
+      rawCategory === 'helicopter' ||
+      rawCategory === 'other' ||
+      rawCategory === 'unknown';
+    const aircraftCategory: Survey['aircraftCategory'] = isRecognizedCategory
+      ? rawCategory
+      : 'unknown';
+    const aircraftCategoryConfirmed =
+      typeof s.aircraftCategoryConfirmed === 'boolean'
+        ? s.aircraftCategoryConfirmed && aircraftCategory !== 'unknown'
+        : isRecognizedCategory && aircraftCategory !== 'unknown';
+    if (aircraftCategory === 'unknown') {
+      unconfirmedAircraftCategories += 1;
+    }
+    return {
+      ...s,
+      aircraftCategory,
+      aircraftCategoryConfirmed,
+      methodologyVersion:
+        s.methodologyVersion === 'EASA-AMC-2026.1'
+          ? migratedMethodology.version
+          : s.methodologyVersion || migratedMethodology.version,
+      methodologySnapshot: s.methodologySnapshot
+        ? migrateMethodologyConfig(s.methodologySnapshot)
+        : { ...migratedMethodology },
+      requireVerifiedCalibration:
+        typeof s.requireVerifiedCalibration === 'boolean' ? s.requireVerifiedCalibration : true,
+    };
+  });
 
   const rawPax = Array.isArray(raw.passengerMeasurements) ? raw.passengerMeasurements : [];
   const migratedPax: PassengerMeasurement[] = rawPax.map((m) => {
@@ -469,7 +492,7 @@ export function migrateAppState(rawInput: unknown): AppState {
             userRole: 'Administrator',
             actionType: 'Schema Migrated',
             entityId: 'workspace',
-            summary: `Safely migrated ${migratedPax.length} passenger record(s) and ${migratedSurveys.length} survey(s) from schema v${fromVersion} to v${CURRENT_SCHEMA_VERSION}. Legacy inclusion defaults preserved as legacy-unverified.`,
+            summary: `Safely migrated ${migratedPax.length} passenger record(s) and ${migratedSurveys.length} survey(s) from schema v${fromVersion} to v${CURRENT_SCHEMA_VERSION}. Legacy inclusion defaults preserved as legacy-unverified.${unconfirmedAircraftCategories > 0 ? ` ${unconfirmedAircraftCategories} survey(s) lacked verified aircraftCategory and defaulted to 'unknown' (confirmation required).` : ''}`,
           },
           ...existingAudit,
         ]
@@ -510,6 +533,10 @@ export function migrateAppState(rawInput: unknown): AppState {
       ...(raw.settings || {}),
       methodology: migratedMethodology,
       methodologyProfiles: existingProfiles,
+      regulatorySources:
+        Array.isArray(raw.settings?.regulatorySources) && raw.settings!.regulatorySources.length > 0
+          ? raw.settings!.regulatorySources
+          : defaults.settings.regulatorySources,
     },
     smartStations: Array.isArray(raw.smartStations) ? raw.smartStations : defaults.smartStations,
     stationSamplingEvents: Array.isArray(raw.stationSamplingEvents)
@@ -542,7 +569,6 @@ function loadInitialState(): AppState {
 }
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<AppState>(loadInitialState);
   const [serverReadiness, setServerReadiness] = useState<ServerReadinessReport | null>(null);
   const [serverReadinessLoading, setServerReadinessLoading] = useState<boolean>(true);
   const [serverReadinessError, setServerReadinessError] = useState<string | null>(null);
@@ -555,199 +581,100 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [supabaseConfigured, setSupabaseConfigured] = useState<boolean>(false);
   const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [authOrganisations, setAuthOrganisations] = useState<AuthOrganisationMembership[]>([]);
-  const [selectedOrganisationId, setSelectedOrganisationId] = useState<string | null>(null);
-  const [storageMode, setStorageMode] = useState<'demo' | 'production'>('demo');
-  const [workspaceViewState, setWorkspaceViewState] = useState<WorkspaceViewState>('demo_ready');
-  const [cloudSyncState, setCloudSyncState] = useState<WorkspaceSyncState>('demo_local');
-  const [cloudRevision, setCloudRevision] = useState<number>(0);
-  const [cloudLastSavedAt, setCloudLastSavedAt] = useState<string | null>(null);
-  const [cloudError, setCloudError] = useState<string | null>(null);
-  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
-  const workspaceViewStateRef = useRef<WorkspaceViewState>('demo_ready');
-  const cloudRevisionRef = useRef<number>(0);
-  const cloudSyncStateRef = useRef<WorkspaceSyncState>('demo_local');
-  const cloudHydratedOrgIdRef = useRef<string | null>(null);
-  const lastSyncedStateRef = useRef<AppState | null>(null);
-  const stateRef = useRef<AppState>(state);
-  const orgLoadSeqRef = useRef<number>(0);
-  const inFlightSaveRef = useRef<Promise<{ ok: boolean; conflict?: boolean; error?: string }> | null>(null);
-  const skipNextDemoSaveRef = useRef<boolean>(false);
-  const cloudSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
-
-  useEffect(() => {
-    workspaceViewStateRef.current = workspaceViewState;
-  }, [workspaceViewState]);
-
-  useEffect(() => {
-    cloudRevisionRef.current = cloudRevision;
-  }, [cloudRevision]);
-
-  useEffect(() => {
-    cloudSyncStateRef.current = cloudSyncState;
-  }, [cloudSyncState]);
-
-  const clearPendingCloudSave = useCallback(() => {
-    if (cloudSaveTimerRef.current) {
-      clearTimeout(cloudSaveTimerRef.current);
-      cloudSaveTimerRef.current = null;
-    }
-  }, []);
-
-  const handleSessionExpired = useCallback(() => {
-    clearPendingCloudSave();
-    orgLoadSeqRef.current += 1;
-    lastGatewaySeqRef.current = 0;
-    processedGatewaySeqsRef.current.clear();
-    cloudHydratedOrgIdRef.current = null;
-    lastSyncedStateRef.current = null;
-    cloudRevisionRef.current = 0;
-    workspaceViewStateRef.current = 'error';
-    cloudSyncStateRef.current = 'error';
-    setAuthUser(null);
-    setAuthOrganisations([]);
-    setSelectedOrganisationId(null);
-    setWorkspaceViewState('error');
-    setCloudSyncState('error');
-    setCloudRevision(0);
-    setCloudLastSavedAt(null);
-    setConflictMessage(null);
-    setCloudError(
-      'Your session expired or was revoked. Please sign in again to access organisation data.'
-    );
-    setState(
-      createEmptyOrganisationWorkspace(
-        {
-          organisationId: 'unauthenticated',
-          organisationName: 'Session Expired',
-          role: 'Reviewer',
-        },
-        null
-      )
-    );
-  }, [clearPendingCloudSave]);
+  const authUserRef = useRef<AuthUserSummary | null>(null);
+  const authOrgsRef = useRef<AuthOrganisationMembership[]>([]);
 
   const demoRepo = useMemo(
     () => createWorkspaceRepository({ mode: 'demo', localStorageKey: STORAGE_KEY }),
     []
   );
 
-  const loadOrgWorkspaceInternal = useCallback(
-    async (
-      orgId: string,
-      membershipOverride?: AuthOrganisationMembership | null,
-      userOverride?: AuthUserSummary | null
-    ) => {
-      // Wait for any already-dispatched save promise to settle before swapping orgs
-      if (inFlightSaveRef.current) {
-        try {
-          await inFlightSaveRef.current;
-        } catch {
-          // Handled by the save owner
-        }
-      }
-      clearPendingCloudSave();
-      const reqSeq = ++orgLoadSeqRef.current;
-      const membership =
-        membershipOverride ||
-        authOrganisations.find((m) => m.organisationId === orgId && m.status === 'active') ||
-        {
+  const handleSessionExpiredRef = useRef<() => void>(() => {});
+
+  const controllerRef = useRef<OrgSwitchController | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = new OrgSwitchController({
+      getMemberships: () => authOrgsRef.current,
+      getCurrentUser: () => authUserRef.current,
+      initialState: loadInitialState(),
+      migratePayload: migrateAppState,
+      autosaveDebounceMs: 650,
+      saveDemoWorkspace: (nextState) => {
+        void demoRepo.saveWorkspace(nextState, 0);
+      },
+      loadWorkspace: async (orgId, signal) => {
+        const repo = createWorkspaceRepository({
+          mode: 'production',
           organisationId: orgId,
-          organisationName: orgId,
-          role: 'Reviewer' as UserRole,
-          status: 'active' as const,
+          useCookieSession: true,
+          onSessionExpired: () => handleSessionExpiredRef.current(),
+        });
+        const loaded = await repo.loadWorkspace({ signal });
+        return {
+          ok: loaded.ok,
+          organisationId: loaded.organisationId ?? null,
+          role: loaded.role ?? null,
+          state: loaded.state,
+          revision: loaded.revision,
+          error: loaded.error,
         };
-      const emptyShell = createEmptyOrganisationWorkspace(membership, userOverride || authUser);
+      },
+      saveWorkspace: async (orgId, payload, expectedRevision) => {
+        const repo = createWorkspaceRepository({
+          mode: 'production',
+          organisationId: orgId,
+          useCookieSession: true,
+          onSessionExpired: () => handleSessionExpiredRef.current(),
+        });
+        return repo.saveWorkspace(payload, expectedRevision);
+      },
+    });
+  }
+  const controller = controllerRef.current;
 
-      // Atomic isolation: hide previous organisation's data immediately BEFORE fetching target org
-      lastGatewaySeqRef.current = 0;
-      processedGatewaySeqsRef.current.clear();
-      cloudHydratedOrgIdRef.current = null;
-      lastSyncedStateRef.current = null;
-      cloudRevisionRef.current = 0;
-      workspaceViewStateRef.current = 'loading';
-      setWorkspaceViewState('loading');
-      setSelectedOrganisationId(orgId);
-      setStorageMode('production');
-      setState(emptyShell);
-      setCloudRevision(0);
-      setCloudLastSavedAt(null);
-      setConflictMessage(null);
-      setCloudError(null);
-      cloudSyncStateRef.current = 'connected';
-      setCloudSyncState('connected');
+  const [ctrlSnap, setCtrlSnap] = useState<OrgSwitchSnapshot>(() => controller.getSnapshot());
 
-      const repo = createWorkspaceRepository({
-        mode: 'production',
-        organisationId: orgId,
-        useCookieSession: true,
-        onSessionExpired: handleSessionExpired,
-      });
-      const loaded = await repo.loadWorkspace();
-      if (reqSeq !== orgLoadSeqRef.current) {
-        return { ok: false, error: 'Superseded by a newer organisation switch.' };
-      }
-      if (!loaded.ok) {
-        cloudHydratedOrgIdRef.current = null;
-        lastSyncedStateRef.current = null;
-        workspaceViewStateRef.current = 'error';
-        setWorkspaceViewState('error');
-        setState(emptyShell);
-        cloudSyncStateRef.current = 'error';
-        setCloudSyncState('error');
-        setCloudError(loaded.error || 'Unable to load organisation workspace.');
-        return { ok: false, error: loaded.error || 'Unable to load organisation workspace.' };
-      }
-      // Strict tenant validation: refuse any response belonging to a different organisation
-      if (loaded.organisationId && loaded.organisationId !== orgId) {
-        const mismatchErr = `Organisation isolation violation blocked: expected '${orgId}', received '${loaded.organisationId}'.`;
-        cloudHydratedOrgIdRef.current = null;
-        lastSyncedStateRef.current = null;
-        workspaceViewStateRef.current = 'error';
-        setWorkspaceViewState('error');
-        setState(emptyShell);
-        cloudSyncStateRef.current = 'error';
-        setCloudSyncState('error');
-        setCloudError(mismatchErr);
-        return { ok: false, error: mismatchErr };
-      }
+  useEffect(() => {
+    const unsubscribe = controller.subscribe((nextSnap) => {
+      setCtrlSnap(nextSnap);
+    });
+    setCtrlSnap(controller.getSnapshot());
+    return () => {
+      unsubscribe();
+      controller.dispose();
+    };
+  }, [controller]);
 
-      if (!loaded.state) {
-        // Empty cloud organisation: NEVER reuse prior org state, demo seed data, or localStorage
-        cloudHydratedOrgIdRef.current = null;
-        lastSyncedStateRef.current = null;
-        cloudRevisionRef.current = 0;
-        setCloudRevision(0);
-        setConflictMessage(null);
-        setCloudError(null);
-        workspaceViewStateRef.current = 'empty_org';
-        setWorkspaceViewState('empty_org');
-        setState(emptyShell);
-        cloudSyncStateRef.current = 'connected';
-        setCloudSyncState('connected');
-        return { ok: true };
-      }
+  const handleSessionExpired = useCallback(() => {
+    lastGatewaySeqRef.current = 0;
+    processedGatewaySeqsRef.current.clear();
+    authUserRef.current = null;
+    authOrgsRef.current = [];
+    setAuthUser(null);
+    setAuthOrganisations([]);
+    controller.markSessionExpired();
+  }, [controller]);
 
-      const migrated = migrateAppState(loaded.state);
-      cloudRevisionRef.current = loaded.revision;
-      setCloudRevision(loaded.revision);
-      setConflictMessage(null);
-      setCloudError(null);
-      cloudSyncStateRef.current = 'connected';
-      setCloudSyncState('connected');
-      cloudHydratedOrgIdRef.current = orgId;
-      lastSyncedStateRef.current = migrated;
-      workspaceViewStateRef.current = 'loaded';
-      setWorkspaceViewState('loaded');
-      setState(migrated);
-      setCloudLastSavedAt(new Date().toISOString());
-      return { ok: true };
+  useEffect(() => {
+    handleSessionExpiredRef.current = handleSessionExpired;
+  }, [handleSessionExpired]);
+
+  const setState = useCallback(
+    (updater: AppState | ((prev: AppState) => AppState)) => {
+      controller.applyLocalEdit(updater);
     },
-    [authOrganisations, authUser, clearPendingCloudSave, handleSessionExpired]
+    [controller]
   );
+
+  const state = ctrlSnap.state;
+  const storageMode = ctrlSnap.storageMode;
+  const workspaceViewState = ctrlSnap.viewState;
+  const selectedOrganisationId = ctrlSnap.selectedOrganisationId;
+  const cloudSyncState = ctrlSnap.syncState;
+  const cloudRevision = ctrlSnap.revision;
+  const cloudLastSavedAt = ctrlSnap.lastSavedAt;
+  const cloudError = ctrlSnap.error;
+  const conflictMessage = ctrlSnap.conflictMessage;
 
   // Restore HttpOnly cookie auth session once on mount and hydrate the active org workspace
   useEffect(() => {
@@ -756,189 +683,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (cancelled) return;
       setSupabaseConfigured(Boolean(session.configured));
       if (session.authenticated && session.user) {
-        setAuthUser(session.user);
         const orgs = session.organisations || [];
+        authUserRef.current = session.user;
+        authOrgsRef.current = orgs;
+        setAuthUser(session.user);
         setAuthOrganisations(orgs);
         if (orgs.length > 0) {
           const initialMembership = orgs[0];
-          await loadOrgWorkspaceInternal(
-            initialMembership.organisationId,
-            initialMembership,
-            session.user
-          );
+          await controller.switchToOrganisation(initialMembership.organisationId, {
+            unsavedStrategy: 'discard',
+            membershipOverride: initialMembership,
+          });
         } else {
-          setStorageMode('demo');
-          workspaceViewStateRef.current = 'demo_ready';
-          setWorkspaceViewState('demo_ready');
-          setCloudSyncState('demo_local');
-          setCloudError(
-            'Signed in, but no active organisation membership is assigned to this account. Ask an Administrator to grant access.'
-          );
+          controller.setNoMembershipSignedIn(session.user, orgs);
         }
       }
     });
     return () => {
       cancelled = true;
     };
-    // Run session restoration once on mount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [demoRepo]);
-
-  // Persist Demo mode via repository; persist Production mode only when loaded, hydrated & genuinely edited
-  useEffect(() => {
-    if (storageMode === 'demo') {
-      if (skipNextDemoSaveRef.current) {
-        skipNextDemoSaveRef.current = false;
-        return;
-      }
-      void demoRepo.saveWorkspace(state, 0);
-      return;
-    }
-    if (!authUser || !selectedOrganisationId) return;
-    if (
-      workspaceViewStateRef.current !== 'loaded' ||
-      cloudHydratedOrgIdRef.current !== selectedOrganisationId
-    ) {
-      // Strictly block autosave during loading, empty_org, error, or mismatched hydration
-      return;
-    }
-    if (lastSyncedStateRef.current === state) {
-      return;
-    }
-    if (cloudSyncStateRef.current === 'conflict' || cloudSyncStateRef.current === 'error') {
-      return;
-    }
-    clearPendingCloudSave();
-    const pendingState = state;
-    const targetOrgId = selectedOrganisationId;
-    const seqAtSchedule = orgLoadSeqRef.current;
-    cloudSyncStateRef.current = 'saving';
-    setCloudSyncState('saving');
-    cloudSaveTimerRef.current = setTimeout(() => {
-      cloudSaveTimerRef.current = null;
-      if (
-        workspaceViewStateRef.current !== 'loaded' ||
-        cloudHydratedOrgIdRef.current !== targetOrgId ||
-        orgLoadSeqRef.current !== seqAtSchedule
-      ) {
-        return;
-      }
-      const repo = createWorkspaceRepository({
-        mode: 'production',
-        organisationId: targetOrgId,
-        useCookieSession: true,
-        onSessionExpired: handleSessionExpired,
-      });
-      const savePromise = repo.saveWorkspace(pendingState, cloudRevisionRef.current).then((res) => {
-        if (
-          workspaceViewStateRef.current !== 'loaded' ||
-          cloudHydratedOrgIdRef.current !== targetOrgId ||
-          orgLoadSeqRef.current !== seqAtSchedule
-        ) {
-          return { ok: false, error: 'Superseded by organisation switch.' };
-        }
-        if (res.ok) {
-          cloudRevisionRef.current = res.revision;
-          lastSyncedStateRef.current = pendingState;
-          setCloudRevision(res.revision);
-          cloudSyncStateRef.current = 'saved';
-          setCloudSyncState('saved');
-          setCloudLastSavedAt(new Date().toISOString());
-          setCloudError(null);
-          setConflictMessage(null);
-          return { ok: true };
-        }
-        if (res.conflict) {
-          cloudSyncStateRef.current = 'conflict';
-          setCloudSyncState('conflict');
-          setConflictMessage(
-            res.error || 'Workspace changed on server. Reload latest revision before saving.'
-          );
-          setCloudError(res.error || 'Revision conflict');
-          return { ok: false, conflict: true, error: res.error || 'Revision conflict' };
-        }
-        cloudSyncStateRef.current = 'error';
-        setCloudSyncState('error');
-        setCloudError(res.error || 'Failed to save workspace to cloud.');
-        return { ok: false, error: res.error || 'Failed to save workspace to cloud.' };
-      });
-      inFlightSaveRef.current = savePromise;
-      void savePromise.finally(() => {
-        if (inFlightSaveRef.current === savePromise) {
-          inFlightSaveRef.current = null;
-        }
-      });
-    }, 650);
-
-    return () => {
-      clearPendingCloudSave();
-    };
-  }, [state, storageMode, authUser, selectedOrganisationId, demoRepo, clearPendingCloudSave, handleSessionExpired]);
+  }, [demoRepo, controller]);
 
   const signIn = useCallback(
     async (email: string, password: string) => {
       const res = await demoRepo.signIn(email, password);
       setSupabaseConfigured(Boolean(res.configured));
       if (!res.authenticated || !res.user) {
-        setCloudError(res.error || 'Sign-in failed.');
+        controller.setCloudError(res.error || 'Sign-in failed.');
         return { ok: false, error: res.error || 'Sign-in failed.' };
       }
       const orgs = res.organisations || [];
+      authUserRef.current = res.user;
+      authOrgsRef.current = orgs;
       setAuthUser(res.user);
       setAuthOrganisations(orgs);
       if (orgs.length > 0) {
-        setCloudError(null);
         const firstMembership = orgs[0];
-        await loadOrgWorkspaceInternal(
-          firstMembership.organisationId,
-          firstMembership,
-          res.user
-        );
+        await controller.switchToOrganisation(firstMembership.organisationId, {
+          unsavedStrategy: 'discard',
+          membershipOverride: firstMembership,
+        });
       } else {
-        setSelectedOrganisationId(null);
-        setStorageMode('demo');
-        workspaceViewStateRef.current = 'demo_ready';
-        setWorkspaceViewState('demo_ready');
-        setCloudSyncState('demo_local');
-        setCloudError(
-          'Signed in, but no active organisation membership is assigned to this account. Ask an Administrator to grant access.'
-        );
+        controller.setNoMembershipSignedIn(res.user, orgs);
       }
       return { ok: true };
     },
-    [demoRepo, loadOrgWorkspaceInternal]
+    [demoRepo, controller]
   );
 
   const signOut = useCallback(async () => {
-    clearPendingCloudSave();
-    orgLoadSeqRef.current += 1;
-    cloudHydratedOrgIdRef.current = null;
-    lastSyncedStateRef.current = null;
-    cloudRevisionRef.current = 0;
-    cloudSyncStateRef.current = 'demo_local';
-    workspaceViewStateRef.current = 'demo_ready';
+    lastGatewaySeqRef.current = 0;
+    processedGatewaySeqsRef.current.clear();
+    authUserRef.current = null;
+    authOrgsRef.current = [];
     await demoRepo.signOut();
-    // Restore the untouched local Demo workspace so private cloud org data never leaks into localStorage
-    skipNextDemoSaveRef.current = true;
-    setState(loadInitialState());
     setAuthUser(null);
     setAuthOrganisations([]);
-    setSelectedOrganisationId(null);
-    setStorageMode('demo');
-    setWorkspaceViewState('demo_ready');
-    setCloudSyncState('demo_local');
-    setCloudRevision(0);
-    setCloudLastSavedAt(null);
-    setCloudError(null);
-    setConflictMessage(null);
-  }, [demoRepo, clearPendingCloudSave]);
+    // Restore the untouched local Demo workspace so private cloud org data never leaks into localStorage
+    controller.signOutToDemo(loadInitialState());
+  }, [demoRepo, controller]);
 
-  const hasUnsavedCloudChanges =
-    storageMode === 'production' &&
-    workspaceViewState === 'loaded' &&
-    cloudHydratedOrgIdRef.current !== null &&
-    lastSyncedStateRef.current !== null &&
-    lastSyncedStateRef.current !== state;
+  const hasUnsavedCloudChanges = controller.hasUnsavedChanges();
 
   const activeCloudMembership = useMemo(
     () =>
@@ -956,171 +761,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     canCreateInitialWorkspace(activeCloudMembership?.role);
 
   const saveCloudWorkspace = useCallback(async () => {
-    if (!authUser || !selectedOrganisationId) {
+    if (!authUserRef.current || !ctrlSnap.selectedOrganisationId) {
       return { ok: false, error: 'Sign in and select an organisation first.' };
     }
-    if (
-      workspaceViewStateRef.current !== 'loaded' ||
-      cloudHydratedOrgIdRef.current !== selectedOrganisationId
-    ) {
-      return { ok: false, error: 'Workspace is not loaded and writable. Initialise or reload first.' };
-    }
-    clearPendingCloudSave();
-    const targetOrgId = selectedOrganisationId;
-    const seqAtSave = orgLoadSeqRef.current;
-    const payloadToSave = state;
-    const repo = createWorkspaceRepository({
-      mode: 'production',
-      organisationId: targetOrgId,
-      useCookieSession: true,
-      onSessionExpired: handleSessionExpired,
-    });
-    cloudSyncStateRef.current = 'saving';
-    setCloudSyncState('saving');
-    const savePromise = repo.saveWorkspace(payloadToSave, cloudRevisionRef.current).then((res) => {
-      if (orgLoadSeqRef.current !== seqAtSave || cloudHydratedOrgIdRef.current !== targetOrgId) {
-        return { ok: false, error: 'Organisation changed during save.' };
-      }
-      if (res.ok) {
-        cloudHydratedOrgIdRef.current = targetOrgId;
-        cloudRevisionRef.current = res.revision;
-        lastSyncedStateRef.current = payloadToSave;
-        setCloudRevision(res.revision);
-        cloudSyncStateRef.current = 'saved';
-        setCloudSyncState('saved');
-        setCloudLastSavedAt(new Date().toISOString());
-        setCloudError(null);
-        setConflictMessage(null);
-        return { ok: true };
-      }
-      if (res.conflict) {
-        cloudSyncStateRef.current = 'conflict';
-        setCloudSyncState('conflict');
-        setConflictMessage(res.error || 'Revision conflict detected.');
-        setCloudError(res.error || 'Revision conflict detected.');
-        return { ok: false, conflict: true, error: res.error || 'Revision conflict detected.' };
-      }
-      cloudSyncStateRef.current = 'error';
-      setCloudSyncState('error');
-      setCloudError(res.error || 'Save failed.');
-      return { ok: false, error: res.error || 'Save failed.' };
-    });
-    inFlightSaveRef.current = savePromise;
-    try {
-      return await savePromise;
-    } finally {
-      if (inFlightSaveRef.current === savePromise) {
-        inFlightSaveRef.current = null;
-      }
-    }
-  }, [authUser, selectedOrganisationId, state, clearPendingCloudSave, handleSessionExpired]);
+    const res = await controller.saveCurrentWorkspace();
+    return {
+      ok: res.ok,
+      conflict: res.conflict,
+      error: res.error || undefined,
+    };
+  }, [controller, ctrlSnap.selectedOrganisationId]);
 
   const selectOrganisation = useCallback(
     async (organisationId: string, options: { unsavedStrategy?: UnsavedSwitchStrategy } = {}) => {
-      if (!authUser) {
+      if (!authUserRef.current) {
         return { ok: false, error: 'Sign in required before selecting an organisation.' };
       }
-      const targetMembership = authOrganisations.find(
-        (m) => m.organisationId === organisationId && m.status === 'active'
-      );
-      if (!targetMembership) {
-        const msg = 'Access denied: user is not an active member of this organisation.';
-        setCloudError(msg);
-        return { ok: false, error: msg };
-      }
-      const strategy = options.unsavedStrategy ?? 'prompt';
-      const dirty =
-        storageMode === 'production' &&
-        selectedOrganisationId !== null &&
-        selectedOrganisationId !== organisationId &&
-        workspaceViewStateRef.current === 'loaded' &&
-        cloudHydratedOrgIdRef.current !== null &&
-        lastSyncedStateRef.current !== null &&
-        lastSyncedStateRef.current !== stateRef.current;
-
-      if (dirty) {
-        if (strategy === 'prompt') {
-          return {
-            ok: false,
-            requiresUnsavedDecision: true,
-            error:
-              'You have unsaved changes in the current organisation workspace. Save or discard them before switching.',
-          };
-        }
-        if (strategy === 'save_first') {
-          const saved = await saveCloudWorkspace();
-          if (!saved.ok) {
-            return {
-              ok: false,
-              error: saved.error || 'Could not save pending changes before switching organisations.',
-            };
-          }
-        }
-      }
-
-      return loadOrgWorkspaceInternal(organisationId, targetMembership, authUser);
+      const res = await controller.switchToOrganisation(organisationId, options);
+      return {
+        ok: res.ok,
+        requiresUnsavedDecision: res.requiresUnsavedDecision,
+        error: res.error,
+      };
     },
-    [authUser, authOrganisations, storageMode, selectedOrganisationId, loadOrgWorkspaceInternal, saveCloudWorkspace]
+    [controller]
   );
 
   const initializeCloudWorkspace = useCallback(async () => {
-    if (!authUser || !selectedOrganisationId || workspaceViewStateRef.current !== 'empty_org') {
-      return { ok: false, error: 'No empty organisation workspace is awaiting initialisation.' };
+    if (!authUserRef.current) {
+      return { ok: false, error: 'Sign in required before initialising an organisation workspace.' };
     }
-    const membership = authOrganisations.find(
-      (m) => m.organisationId === selectedOrganisationId && m.status === 'active'
-    );
-    if (!membership || !canCreateInitialWorkspace(membership.role)) {
-      const msg =
-        'Access denied: only an Administrator or Survey Manager may initialise an empty organisation workspace.';
-      setCloudError(msg);
-      return { ok: false, error: msg };
-    }
-    const targetOrgId = selectedOrganisationId;
-    const seqAtInit = orgLoadSeqRef.current;
-    const initialWorkspace = createEmptyOrganisationWorkspace(membership, authUser);
-    const repo = createWorkspaceRepository({
-      mode: 'production',
-      organisationId: targetOrgId,
-      useCookieSession: true,
-      onSessionExpired: handleSessionExpired,
-    });
-    cloudSyncStateRef.current = 'saving';
-    setCloudSyncState('saving');
-    const saved = await repo.saveWorkspace(initialWorkspace, 0);
-    if (orgLoadSeqRef.current !== seqAtInit || selectedOrganisationId !== targetOrgId) {
-      return { ok: false, error: 'Organisation changed during initialisation.' };
-    }
-    if (!saved.ok) {
-      cloudSyncStateRef.current = 'error';
-      setCloudSyncState('error');
-      setCloudError(saved.error || 'Failed to initialise organisation workspace.');
-      return { ok: false, error: saved.error || 'Failed to initialise organisation workspace.' };
-    }
-    cloudHydratedOrgIdRef.current = targetOrgId;
-    cloudRevisionRef.current = saved.revision;
-    lastSyncedStateRef.current = initialWorkspace;
-    workspaceViewStateRef.current = 'loaded';
-    setWorkspaceViewState('loaded');
-    setState(initialWorkspace);
-    setCloudRevision(saved.revision);
-    cloudSyncStateRef.current = 'saved';
-    setCloudSyncState('saved');
-    setCloudLastSavedAt(new Date().toISOString());
-    setCloudError(null);
-    setConflictMessage(null);
-    return { ok: true };
-  }, [authUser, authOrganisations, selectedOrganisationId, handleSessionExpired]);
+    const res = await controller.initializeEmptyWorkspace();
+    return { ok: res.ok, error: res.error };
+  }, [controller]);
 
   const reloadCloudWorkspace = useCallback(async () => {
-    if (!authUser || !selectedOrganisationId) {
+    if (!authUserRef.current || !controller.getSnapshot().selectedOrganisationId) {
       return { ok: false, error: 'Not connected to a cloud organisation.' };
     }
-    const membership = authOrganisations.find(
-      (m) => m.organisationId === selectedOrganisationId && m.status === 'active'
-    );
-    return loadOrgWorkspaceInternal(selectedOrganisationId, membership || null, authUser);
-  }, [authUser, authOrganisations, selectedOrganisationId, loadOrgWorkspaceInternal]);
+    const res = await controller.reloadCurrentOrganisation();
+    return { ok: res.ok, error: res.error };
+  }, [controller]);
 
   const migrateLocalWorkspaceToCloud = useCallback(
     async (params: {
@@ -1141,29 +822,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         allowOverwriteExisting: params.allowOverwriteExisting,
       });
       if (result.ok) {
-        clearPendingCloudSave();
-        orgLoadSeqRef.current += 1;
-        cloudHydratedOrgIdRef.current = params.organisationId;
-        cloudRevisionRef.current = result.revision;
-        lastSyncedStateRef.current = params.payload;
-        cloudSyncStateRef.current = 'saved';
-        workspaceViewStateRef.current = 'loaded';
-        setWorkspaceViewState('loaded');
-        setSelectedOrganisationId(params.organisationId);
-        setStorageMode('production');
-        setCloudRevision(result.revision);
-        setCloudSyncState('saved');
-        setCloudLastSavedAt(new Date().toISOString());
-        setCloudError(null);
-        setConflictMessage(null);
         const refreshedOrgs = await demoRepo.listOrganisations();
         if (refreshedOrgs.length > 0) {
+          authOrgsRef.current = refreshedOrgs;
           setAuthOrganisations(refreshedOrgs);
         }
+        controller.applyMigratedWorkspace(
+          params.organisationId,
+          params.payload,
+          result.revision
+        );
       }
       return result;
     },
-    [clearPendingCloudSave, demoRepo, handleSessionExpired]
+    [demoRepo, handleSessionExpired, controller]
   );
 
   const currentUser: User = useMemo(() => {

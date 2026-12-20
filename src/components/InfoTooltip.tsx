@@ -74,28 +74,10 @@ export const StatusLabel: React.FC<{
   const normalized = status.toLowerCase();
   let cls = 'bg-slate-100 text-[#172B3A] border-[#E2E8F0]';
   if (
-    normalized.includes('valid') ||
-    normalized.includes('completed') ||
-    normalized.includes('reached') ||
-    normalized.includes('verified') ||
-    normalized.includes('resolved') ||
-    normalized === 'met'
-  ) {
-    cls = 'bg-emerald-50 text-[#16845B] border-emerald-200';
-  } else if (
-    normalized.includes('progress') ||
-    normalized.includes('under review') ||
-    normalized.includes('planning')
-  ) {
-    cls = 'bg-[#EAF2FA] text-[#2463A6] border-blue-200';
-  } else if (
-    normalized.includes('warning') ||
-    normalized.includes('review required') ||
-    normalized.includes('medium') ||
-    normalized.includes('pending')
-  ) {
-    cls = 'bg-amber-50 text-[#D98B20] border-amber-200';
-  } else if (
+    normalized.includes('not met') ||
+    normalized.includes('not reached') ||
+    normalized.includes('not provided') ||
+    normalized.includes('incomplete') ||
     normalized.includes('critical') ||
     normalized.includes('high') ||
     normalized.includes('flagged') ||
@@ -104,6 +86,33 @@ export const StatusLabel: React.FC<{
     normalized.includes('excluded')
   ) {
     cls = 'bg-red-50 text-[#C74646] border-red-200';
+  } else if (
+    normalized.includes('unverified') ||
+    normalized.includes('source validation') ||
+    normalized.includes('warning') ||
+    normalized.includes('review required') ||
+    normalized.includes('provisional') ||
+    normalized.includes('partially') ||
+    normalized.includes('medium') ||
+    normalized.includes('pending')
+  ) {
+    cls = 'bg-amber-50 text-[#D98B20] border-amber-200';
+  } else if (
+    normalized.includes('progress') ||
+    normalized.includes('under review') ||
+    normalized.includes('planning')
+  ) {
+    cls = 'bg-[#EAF2FA] text-[#2463A6] border-blue-200';
+  } else if (
+    normalized.includes('valid') ||
+    normalized.includes('completed') ||
+    normalized.includes('reached') ||
+    normalized.includes('verified') ||
+    normalized.includes('resolved') ||
+    normalized === 'met' ||
+    normalized.includes('eligible')
+  ) {
+    cls = 'bg-emerald-50 text-[#16845B] border-emerald-200';
   }
 
   return (

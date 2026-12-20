@@ -236,3 +236,68 @@ export function buildDatasetSnapshotRef(
     .padStart(6, '0');
   return `${surveyId.toUpperCase()}-N${paxCount}-E${eligibleCount}-B${bagCount}-${checksum}`;
 }
+
+export const ELIGIBILITY_ENGINE_VERSION = 'f1.6';
+
+export interface SurveyCalculationCacheKeyInput {
+  surveyId: string;
+  datasetRevision: string;
+  methodologyVersion: string;
+  samplingPlanVersion: string;
+  eligibilityEngineVersion?: string;
+}
+
+export interface SurveyCalculationCacheEntry<T> {
+  cacheKey: string;
+  result: T;
+  computedAt: string;
+}
+
+export function buildSurveyCalculationCacheKey(input: SurveyCalculationCacheKeyInput): string {
+  return [
+    input.surveyId,
+    input.datasetRevision,
+    input.methodologyVersion,
+    input.samplingPlanVersion,
+    input.eligibilityEngineVersion || ELIGIBILITY_ENGINE_VERSION,
+  ].join('::');
+}
+
+/**
+ * Per-survey calculation cache ensuring edits or measurement additions in one
+ * survey invalidate only that survey's computed output without recomputing others.
+ */
+export class PerSurveyCalculationCache<T> {
+  private entries = new Map<string, SurveyCalculationCacheEntry<T>>();
+
+  getOrCompute(
+    keyInput: SurveyCalculationCacheKeyInput,
+    computeFn: () => T
+  ): { value: T; cacheHit: boolean; cacheKey: string } {
+    const cacheKey = buildSurveyCalculationCacheKey(keyInput);
+    const existing = this.entries.get(keyInput.surveyId);
+    if (existing && existing.cacheKey === cacheKey) {
+      return { value: existing.result, cacheHit: true, cacheKey };
+    }
+    const result = computeFn();
+    this.entries.set(keyInput.surveyId, {
+      cacheKey,
+      result,
+      computedAt: new Date().toISOString(),
+    });
+    return { value: result, cacheHit: false, cacheKey };
+  }
+
+  invalidateSurvey(surveyId: string): void {
+    this.entries.delete(surveyId);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  size(): number {
+    return this.entries.size;
+  }
+}
+
