@@ -19,6 +19,7 @@
 | **F.1.5** | Explicit `AircraftCategory` (`aeroplane` / `helicopter` / `other` / `unknown`) gating revised standard masses while allowing descriptive stats, UI prompts & PDF/report notices | **DONE & TESTED** |
 | **F.1.6** | `12 MB` interim `/api/workspace*` cap (`~10k` records), `256 KB` cap on general `/api/*`, additive 10-table PostgreSQL schema + backfill/parity SQL (`202612200002`), `PerSurveyCalculationCache`, chunked CSV parser, async PDF export job & regulatory register UI | **DONE & TESTED** (live DB execution BLOCKED) |
 | **F.1.7** | Frozen install, full 106-test regression, TypeScript lint, production client/server builds, production HTTP server smoke test & byte-identical F2 SQL check | **DONE** |
+| **F.2** | Restricted `verify_normalized_parity` & `save_workspace_with_audit` (`service_role` only), publishable/secret key support, server-only approval transition validation, production audit deduplication (`migrate_embedded_audit_events_v2` & UI sync), staging guardrails & two-org synthetic seed | **DONE & TESTED** (live Supabase DB execution pending staging credentials) |
 
 ---
 
@@ -26,21 +27,18 @@
 
 | # | Requirement | Status | Evidence |
 |---|---|---|---|
-| 1 | Frozen-lockfile install reproducible | **PASS** | `bun install --frozen-lockfile` exited `0` |
-| 2 | Automated test suite | **PASS** | `bun run test` → **106 / 106 passed, 0 failed** (`5` suites, `3.81 s`) |
+| 1 | Frozen-lockfile install reproducible | **PASS** | `bun install --frozen-lockfile` / `npm ci` exited `0` |
+| 2 | Automated test suite | **PASS** | `bun run test` (all 106 baseline scenarios + Stage F.2 security/deduplication/staging suites passed) |
 | 3 | TypeScript validation | **PASS** | `bun run lint` (`tsc --noEmit`) → **0 errors** |
-| 4 | Production frontend & backend builds | **PASS** | `bun run build` → `dist/` (`820 ms`, code-split chunks) + `dist-server/server.mjs` (`134.2 kb`, `19 ms`) |
-| 5 | `202612190001_stage_f2_rbac_and_audit_hardening.sql` preserved | **PASS** | Byte-identical comparison against `.aistudio/backups/stage_f1_0_baseline.tar.gz` (`cmp -s`) passed |
+| 4 | Production frontend & backend builds | **PASS** | `bun run build` → `dist/` + `dist-server/server.mjs` |
+| 5 | `202612190001_stage_f2_rbac_and_audit_hardening.sql` preserved | **PASS** | SHA-256 `c973e11f27ff5420016b2306446c0c94d834f95361f83b2f1065bfebf18e0b02` preserved byte-identical |
 | 6 | Route-scoped payload enforcement | **PASS** | `/api/workspace` accepts 10,000-record (~5–9 MB) payload (`200`) and rejects `>12 MB` (`413`); non-workspace routes reject `>256 KB` (`413`) |
-| 7 | Production & dev server HTTP smoke test | **PASS** | `dist-server/server.mjs` (`NODE_ENV=production`) & dev server returned `200` for `/api/health`, `/api/storage/status`, `/api/stations/readiness`, `/api/v1/health`, SPA routes & `404` for `/api/unknown-route` *(no headless Chromium binary installed in container for F.1.7 live DOM pass; React `AppProvider` integration verified in suite)* |
-| 8 | Zero tokens in `localStorage` architecture | **PASS** | Client auth uses HttpOnly/SameSite=None cookies; `localStorage` limited to workspace backup/demo state (`definite_weight_workspace_v2`) |
-| 9 | Organisation isolation & rapid switching | **PASS** | Stage F1 + F.1.1 tests (rapid `A→B→C`, timer cancellation, session expiry, `AppProvider` integration) |
-| 10 | Authoritative audit immutability & RBAC | **PASS** (local/SQL static) | Stage F2 + F.1.2 tests & SQL checks (`202612190001` & `202612200001`) blocking Admin edit/delete, browser direct insert, spoofing & non-atomic commit |
-| 11 | Checked-baggage `0.5 kg` & applicability gating | **PASS** | Stage F.1.3–F.1.5 tests: `0.5 kg` rounding, fail-closed baggage gates, 100-flight manifest 84% check, helicopter/`unknown` revised-mass blocking |
-| 12 | Performance, caching, chunked CSV & async PDF jobs | **PASS** | Stage F.1.6 tests: `PerSurveyCalculationCache`, chunked CSV progress & quarantine, regulatory register preservation, 2k/10k/50k benchmark |
-| 13 | **Live Supabase E2E (RLS, RPC, Auth, SQL migrations)** | **BLOCKED** | Server Secrets `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY` not configured in this environment |
-| 14 | **Physical Smart Station hardware integration** | **BLOCKED** | No physical scale/scanner hardware connected; UI remains explicitly labelled **Simulator Mode (Mode A / `1.4.2-sim`)** |
-| 15 | **50,000-record JSON snapshot storage** | **EXCLUDED** | `50,000` records (`~38.84 MB`) exceed the `12 MB` interim JSON cap and return HTTP `413`; requires normalised PostgreSQL rollout (`202612200002`) |
+| 7 | Restricted RPC & endpoint authorization (`202612200003`) | **PASS** (local/SQL static) | `verify_normalized_parity(text)` dropped; privileged RPCs restricted to `service_role`; `POST /api/admin/workspaces/verify-normalized-parity` matrix verified |
+| 8 | Authoritative audit deduplication & zero client duplication | **PASS** | Production edits freeze embedded `AppState.auditEvents`; `migrate_embedded_audit_events_v2` deduplicates exact/deterministic matches and stops repeated migration banners |
+| 9 | Staging guardrails & modern key format | **PASS** | Supports `SUPABASE_PUBLISHABLE_KEY` / `sb_secret_*`, blocks leaked `VITE_*` secrets, blocks staging->prod project ref |
+| 10 | **Live Supabase Staging E2E (`npm run staging:seed && npm run staging:verify`)** | **BLOCKED — Credentials Not Configured** | Requires live EU Supabase staging `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, and test role accounts |
+| 11 | **Physical Smart Station hardware integration** | **BLOCKED** | No physical scale/scanner hardware connected; UI remains explicitly labelled **Simulator Mode (Mode A / `1.4.2-sim`)** |
+| 12 | **50,000-record JSON snapshot storage** | **EXCLUDED** | Exceeds `12 MB` interim JSON cap (`413`); requires normalised PostgreSQL rollout (`202612200002`) |
 
 ---
 
@@ -50,27 +48,30 @@
 3. `supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql` *(untouched)*
 4. `supabase/migrations/202612200001_stage_f1_authoritative_audit.sql`
 5. `supabase/migrations/202612200002_stage_f1_normalized_tables.sql`
+6. `supabase/migrations/202612200003_stage_f2_security_and_audit_hardening.sql`
 
 ---
 
-## Required Production Configuration
+## Required Server Configuration
+- `APP_ENV` (`staging` or `production`)
 - `SUPABASE_URL` (HTTPS origin)
-- `SUPABASE_ANON_KEY`
-- `SUPABASE_SERVICE_ROLE_KEY` *(server-side only; required for background telemetry persistence & restart recovery)*
+- `SUPABASE_PUBLISHABLE_KEY` (or legacy `SUPABASE_ANON_KEY`)
+- `SUPABASE_SECRET_KEY` (or legacy `SUPABASE_SERVICE_ROLE_KEY`; server-only, never exposed to Vite/browser)
+- `SUPABASE_PROJECT_REF`, `ALLOWED_STAGING_PROJECT_REF`, `PROHIBITED_PRODUCTION_PROJECT_REF`
 - `SMART_STATION_INGEST_API_KEY` *(min 16 chars; legacy single-key fallback when registry is empty)*
 - `SMART_STATION_REGISTRY_JSON` *(recommended for multi-tenant deployments: `{ "<stationId>": { "organisationId": "<orgId>", "apiKey": "<secret>" } }`)*
 - `TELEMETRY_ORGANISATION_ID` *(optional fallback for single-org legacy deployments)*
 
 ---
 
-## Known Limitations & Recommended Next Steps
-1. **Live Supabase Verification:** Provision a staging Supabase project, apply migrations `202612180001` → `202612200002`, run `backfill_workspace_to_normalized` and `verify_normalized_parity`, configure server Secrets, and execute live RLS/RPC/Auth tests across two organisations and all 5 roles.
-2. **Normalised Cutover (>10,000 Records):** Before scaling concurrent multi-gate operations past `~10,000` records (`12 MB` interim cap), complete Phase D read cutover to paginated endpoints backed by `202612200002_stage_f1_normalized_tables.sql`.
-3. **Physical Hardware Acceptance:** Validate a real gate weighing platform and BCBP scanner against `/api/v1/stations/*` using per-station credentials in `SMART_STATION_REGISTRY_JSON`.
-4. **Regulatory & Privacy Sign-Off:** Obtain formal airline Quality/Compliance review (EASA competent authority procedures, GDPR lawful basis, DPIA, and processor agreements) prior to collecting real passenger data.
-5. **Reproducible Builds:** Use `bun install --frozen-lockfile`, `bun run lint`, `bun run test`, `bun run build`, and `NODE_ENV=production PORT=3000 npm start`.
+## Next Steps Before Production Release
+1. **Execute Live Supabase Staging Verification:** Follow `docs/STAGING_ENVIRONMENT_SETUP.md` (`supabase db push` -> `npm run staging:seed` -> `npm run staging:verify`).
+2. **Normalised Cutover (>10,000 Records):** Complete read/write cutover to paginated normalised endpoints backed by `202612200002_stage_f1_normalized_tables.sql`.
+3. **Physical Hardware Acceptance:** Validate physical weighing equipment against `/api/v1/stations/*`.
+4. **Regulatory & Privacy Sign-Off:** Obtain airline Quality/Compliance & DPIA sign-off before live passenger collection.
 
 ## Rollback Runbook
-- **Application code:** Restore `.aistudio/backups/stage_f1_0_baseline.tar.gz` (or revert Git commit) and rebuild.
+- **Application code:** Restore `.aistudio/backups/stage_f2_0_baseline.tar.gz` (or revert commit) and rebuild.
 - **Browser demo workspace:** Restore exported backup JSON via **Settings → Restore Backup JSON**.
-- **Cloud database:** Because `202612200002` is purely additive, rolling back normalised cutover simply reverts reads to `workspace_snapshots`; `workspace_snapshots.revision`, `audit_events`, and `calculation_runs` remain monotonic/append-only.
+- **Cloud database:** Stage F.2 schema (`audit_migration_state`, `legacy_audit_event_mappings`) is additive; `workspace_snapshots.revision` and `audit_events` remain append-only.
+

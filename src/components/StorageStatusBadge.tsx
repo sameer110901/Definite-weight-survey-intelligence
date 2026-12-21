@@ -3,6 +3,8 @@ import { Cloud, CloudOff, Database, WifiOff } from 'lucide-react';
 
 interface StorageStatusApiResponse {
   mode: 'supabase_configured' | 'demo_only';
+  appEnv?: 'demo' | 'local' | 'staging' | 'production';
+  supabaseProjectRef?: string | null;
   supabaseConfigured: boolean;
   authConfigured: boolean;
   message: string;
@@ -64,15 +66,28 @@ export const StorageStatusBadge: React.FC<{ onClick?: () => void; compact?: bool
   }
 
   if (status?.supabaseConfigured) {
+    const isStaging = status.appEnv === 'staging';
     return (
       <button
         type="button"
         onClick={onClick}
         title={status.message}
-        className="inline-flex items-center gap-1.5 rounded border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-[#2463A6] whitespace-nowrap hover:bg-sky-100"
+        className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium whitespace-nowrap ${
+          isStaging
+            ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+            : 'border-sky-200 bg-sky-50 text-[#2463A6] hover:bg-sky-100'
+        }`}
       >
         <Cloud className="h-3 w-3 shrink-0" />
-        <span>{compact ? 'Cloud Ready' : 'Cloud Configured · Sign-In Required'}</span>
+        <span>
+          {isStaging
+            ? compact
+              ? 'STAGING · Cloud Ready'
+              : `STAGING${status.supabaseProjectRef ? ` (${status.supabaseProjectRef})` : ''} · Sign-In Required`
+            : compact
+            ? 'Cloud Ready'
+            : 'Cloud Configured · Sign-In Required'}
+        </span>
       </button>
     );
   }

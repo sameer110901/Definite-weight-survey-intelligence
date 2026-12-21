@@ -271,6 +271,8 @@ interface AppContextValue {
   hasUnsavedCloudChanges: boolean;
   canInitializeEmptyWorkspace: boolean;
   supabaseConfigured: boolean;
+  appEnv: 'demo' | 'local' | 'staging' | 'production';
+  supabaseProjectRef: string | null;
   authUser: AuthUserSummary | null;
   authOrganisations: AuthOrganisationMembership[];
   selectedOrganisationId: string | null;
@@ -579,6 +581,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // Cloud auth & workspace repository state (zero tokens stored in localStorage)
   const [supabaseConfigured, setSupabaseConfigured] = useState<boolean>(false);
+  const [appEnv, setAppEnv] = useState<'demo' | 'local' | 'staging' | 'production'>('demo');
+  const [supabaseProjectRef, setSupabaseProjectRef] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUserSummary | null>(null);
   const [authOrganisations, setAuthOrganisations] = useState<AuthOrganisationMembership[]>([]);
   const authUserRef = useRef<AuthUserSummary | null>(null);
@@ -679,6 +683,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Restore HttpOnly cookie auth session once on mount and hydrate the active org workspace
   useEffect(() => {
     let cancelled = false;
+    if (typeof fetch === 'function') {
+      void fetch('/api/storage/status', { cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((statusJson: { appEnv?: 'demo' | 'local' | 'staging' | 'production'; supabaseProjectRef?: string | null } | null) => {
+          if (cancelled || !statusJson) return;
+          if (statusJson.appEnv) {
+            setAppEnv(statusJson.appEnv);
+          }
+          setSupabaseProjectRef(statusJson.supabaseProjectRef ?? null);
+        })
+        .catch(() => {
+          // Ignore storage status network errors in offline/demo mode
+        });
+    }
     void demoRepo.getAuthSession().then(async (session) => {
       if (cancelled) return;
       setSupabaseConfigured(Boolean(session.configured));
@@ -2844,6 +2862,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hasUnsavedCloudChanges,
         canInitializeEmptyWorkspace,
         supabaseConfigured,
+        appEnv,
+        supabaseProjectRef,
         authUser,
         authOrganisations,
         selectedOrganisationId,

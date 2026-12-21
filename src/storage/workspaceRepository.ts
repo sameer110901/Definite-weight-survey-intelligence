@@ -12,6 +12,9 @@ export type WorkspaceSyncState =
 
 export interface StorageStatusInfo {
   mode: 'demo' | 'production';
+  appEnv?: 'demo' | 'local' | 'staging' | 'production';
+  supabaseProjectRef?: string | null;
+  stagingGuardrailError?: string | null;
   syncState: WorkspaceSyncState;
   backendConfigured: boolean;
   authenticated: boolean;
@@ -91,6 +94,15 @@ export interface AuthoritativeAuditEventItem {
   metadata?: Record<string, unknown>;
 }
 
+export interface AuditMigrationStateInfo {
+  status: 'not_started' | 'in_progress' | 'completed' | 'failed';
+  sourceEventCount: number;
+  existingCanonicalMatches: number;
+  newlyImportedCount: number;
+  unresolvedCount: number;
+  completedAt: string | null;
+}
+
 export interface AuditEventsListResponse {
   ok: boolean;
   organisationId: string | null;
@@ -100,15 +112,40 @@ export interface AuditEventsListResponse {
   pageSize: number;
   hasUnmigratedLegacy: boolean;
   unmigratedLegacyCount: number;
+  auditMigrationState?: AuditMigrationStateInfo;
   error?: string;
 }
 
 export interface LegacyAuditMigrationResponse {
   ok: boolean;
+  status?: 'completed' | 'already_completed' | 'in_progress' | 'failed';
   migratedCount: number;
   skippedExistingCount: number;
+  existingCanonicalMatches?: number;
+  unresolvedCount?: number;
   totalEmbeddedCount: number;
+  sourceChecksum?: string;
   message: string;
+}
+
+export interface NormalizedParityCheckResponse {
+  ok: boolean;
+  organisationId: string | null;
+  parityStatus?: 'PASS' | 'FAIL' | 'INCOMPLETE' | 'REVIEW REQUIRED' | 'DENIED';
+  parityPassed?: boolean;
+  snapshotCounts?: Record<string, number>;
+  normalizedCounts?: Record<string, number>;
+  snapshotMassSums?: { passengerKg: number; baggageKg: number };
+  normalizedMassSums?: { passengerKg: number; baggageKg: number };
+  checksumMatches?: {
+    surveys: boolean;
+    passengerMeasurements: boolean;
+    baggageMeasurements: boolean;
+  };
+  missingOrDuplicateCount?: number;
+  crossOrgFkViolations?: number;
+  fkIntegrityViolations?: number;
+  error?: string;
 }
 
 export interface WorkspaceRepositoryOptions {
@@ -281,11 +318,17 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         const res = await fetch('/api/storage/status', { cache: 'no-store' });
         const json = (await res.json()) as {
           supabaseConfigured?: boolean;
+          appEnv?: 'demo' | 'local' | 'staging' | 'production';
+          supabaseProjectRef?: string | null;
+          stagingGuardrailError?: string | null;
           message?: string;
         };
         if (options.mode === 'demo') {
           return {
             mode: 'demo',
+            appEnv: json.appEnv || 'demo',
+            supabaseProjectRef: json.supabaseProjectRef ?? null,
+            stagingGuardrailError: json.stagingGuardrailError ?? null,
             syncState: 'demo_local',
             backendConfigured: Boolean(json.supabaseConfigured),
             authenticated: false,
@@ -299,6 +342,9 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         }
         return {
           mode: 'production',
+          appEnv: json.appEnv || 'production',
+          supabaseProjectRef: json.supabaseProjectRef ?? null,
+          stagingGuardrailError: json.stagingGuardrailError ?? null,
           syncState: json.supabaseConfigured
             ? hasAuthCredential()
               ? 'connected'
@@ -314,6 +360,9 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
       } catch {
         return {
           mode: options.mode,
+          appEnv: options.mode === 'demo' ? 'demo' : 'production',
+          supabaseProjectRef: null,
+          stagingGuardrailError: null,
           syncState: options.mode === 'demo' ? 'demo_local' : 'offline',
           backendConfigured: false,
           authenticated: hasAuthCredential(),
@@ -693,6 +742,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
           pageSize: number;
           hasUnmigratedLegacy: boolean;
           unmigratedLegacyCount: number;
+          auditMigrationState?: AuditMigrationStateInfo;
         };
         return {
           ok: true,
@@ -703,6 +753,7 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
           pageSize: Number(data.pageSize ?? pageSize),
           hasUnmigratedLegacy: Boolean(data.hasUnmigratedLegacy),
           unmigratedLegacyCount: Number(data.unmigratedLegacyCount ?? 0),
+          auditMigrationState: data.auditMigrationState,
         };
       } catch {
         return {
@@ -750,9 +801,13 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
         }
         return {
           ok: true,
+          status: data.status,
           migratedCount: Number(data.migratedCount ?? 0),
           skippedExistingCount: Number(data.skippedExistingCount ?? 0),
+          existingCanonicalMatches: data.existingCanonicalMatches,
+          unresolvedCount: data.unresolvedCount,
           totalEmbeddedCount: Number(data.totalEmbeddedCount ?? 0),
+          sourceChecksum: data.sourceChecksum,
           message: data.message || 'Legacy audit migration completed.',
         };
       } catch {
@@ -762,6 +817,54 @@ export function createWorkspaceRepository(options: WorkspaceRepositoryOptions) {
           skippedExistingCount: 0,
           totalEmbeddedCount: 0,
           message: 'Network error while migrating legacy audit history.',
+        };
+      }
+    },
+
+    async verifyNormalizedParity(): Promise<NormalizedParityCheckResponse> {
+      if (options.mode !== 'production' || !options.organisationId || !hasAuthCredential()) {
+        return {
+          ok: false,
+          organisationId: options.organisationId || null,
+          error: 'Signed-in production session required for normalised parity verification.',
+        };
+      }
+      try {
+        const res = await fetchWithSessionRefresh('/api/admin/workspaces/verify-normalized-parity', {
+          method: 'POST',
+          headers: authHeaders(),
+          credentials: 'include',
+          body: JSON.stringify({ organisationId: options.organisationId }),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<NormalizedParityCheckResponse> & {
+          error?: string;
+        };
+        if (!res.ok) {
+          return {
+            ok: false,
+            organisationId: options.organisationId,
+            error: data.error || `Parity verification failed (HTTP ${res.status}).`,
+          };
+        }
+        return {
+          ok: true,
+          organisationId: data.organisationId ?? options.organisationId,
+          parityStatus: data.parityStatus,
+          parityPassed: data.parityPassed,
+          snapshotCounts: data.snapshotCounts,
+          normalizedCounts: data.normalizedCounts,
+          snapshotMassSums: data.snapshotMassSums,
+          normalizedMassSums: data.normalizedMassSums,
+          checksumMatches: data.checksumMatches,
+          missingOrDuplicateCount: data.missingOrDuplicateCount,
+          crossOrgFkViolations: data.crossOrgFkViolations,
+          fkIntegrityViolations: data.fkIntegrityViolations,
+        };
+      } catch {
+        return {
+          ok: false,
+          organisationId: options.organisationId,
+          error: 'Network error while verifying normalised parity.',
         };
       }
     },

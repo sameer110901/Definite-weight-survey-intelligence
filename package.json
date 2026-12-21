@@ -11,6 +11,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist dist-server server.js",
     "lint": "tsc --noEmit",
+    "staging:seed": "tsx src/staging/runLiveSupabaseTests.ts --seed-only",
+    "staging:verify": "tsx src/staging/runLiveSupabaseTests.ts --verify",
     "test": "tsx --test src/engine/engine.test.ts src/engine/regulatory.test.ts src/station/station.test.ts src/engine/evidencePackage.test.ts src/server/stationGateway.test.ts src/server/supabaseWorkspace.test.ts src/storage/localMigration.test.ts src/storage/orgSwitchController.test.ts"
   },
   "dependencies": {

@@ -325,6 +325,8 @@ export function createServerApp(
       ok: true,
       status: 'healthy',
       env: process.env.NODE_ENV === 'production' ? 'production' : 'development',
+      appEnv: supabaseConfig.appEnv || (supabaseConfig.configured ? 'production' : 'demo'),
+      stagingGuardrailOk: supabaseConfig.stagingGuardrailOk ?? true,
       uptimeSec: Math.floor(process.uptime()),
       storageMode: supabaseConfig.configured ? 'supabase_configured' : 'demo_only',
       inboundGatewayArmed: gatewayConfig.inboundConfigured && gatewayConfig.inboundMeetsMinLength,
@@ -832,6 +834,11 @@ export function createServerApp(
       return null;
     }
 
+    if (config.stagingGuardrailOk === false && config.stagingGuardrailError) {
+      res.status(503).json({ error: config.stagingGuardrailError });
+      return null;
+    }
+
     const rate = workspaceLimiter.allow(getClientIp(req));
     if (!rate.allowed) {
       res.setHeader('Retry-After', String(rate.retryAfterSec));
@@ -1004,6 +1011,13 @@ export function createServerApp(
             res.status(checkedCtx.status).json({ error: checkedCtx.error });
             return;
           }
+          if (/\bapprov/i.test(checkedCtx.event.action)) {
+            res.status(403).json({
+              error:
+                'Fabricated approval audit actions are prohibited. Survey approvals must originate from an authorised survey approval status transition.',
+            });
+            return;
+          }
           derivedAuditEvents = [
             {
               id: `AUD-SRV-${Date.now().toString(36).toUpperCase()}-${Math.random()
@@ -1044,6 +1058,7 @@ export function createServerApp(
             existingPayload: existing?.payload ?? null,
             nextPayload: payload,
             existingAuditEvents,
+            actorRole: ctx.membership.role,
           });
         }
 
@@ -1244,6 +1259,58 @@ export function createServerApp(
         res.status(result.status === 'completed' ? 201 : 200).json(result);
       } catch {
         res.status(502).json({ error: 'Database migration failed. Local workspace preserved.' });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Restricted Server-Only Normalized Parity Verification Endpoint
+  // (Requires authenticated HttpOnly/Bearer session + active Admin / Survey Manager)
+  // =========================================================================
+  app.post(
+    '/api/admin/workspaces/verify-normalized-parity',
+    requireSameOrigin,
+    async (req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const ctx = await requireWorkspaceMember(req, res, 'canMigrateWorkspace');
+      if (!ctx) return;
+
+      if (ctx.membership.role !== 'Administrator' && ctx.membership.role !== 'Survey Manager') {
+        res.status(403).json({
+          error: `Access denied: role '${ctx.membership.role}' is not authorised for parity verification.`,
+        });
+        return;
+      }
+
+      // Reject any client attempt to spoof requesterId, userId, actorId, or role in request body
+      const bodyRequester =
+        typeof req.body?.requesterId === 'string'
+          ? req.body.requesterId.trim()
+          : typeof req.body?.userId === 'string'
+          ? req.body.userId.trim()
+          : typeof req.body?.actorId === 'string'
+          ? req.body.actorId.trim()
+          : '';
+      const bodyRole = typeof req.body?.role === 'string' ? req.body.role.trim() : '';
+      if ((bodyRequester && bodyRequester !== ctx.user.id) || (bodyRole && bodyRole !== ctx.membership.role)) {
+        res.status(403).json({
+          error: 'Access denied: requester identity and role are bound strictly to verified session.',
+        });
+        return;
+      }
+
+      if (!ctx.backend.verifyNormalizedParity) {
+        res.status(501).json({
+          error: 'Normalized parity verification is not supported by active backend.',
+        });
+        return;
+      }
+
+      try {
+        const report = await ctx.backend.verifyNormalizedParity(ctx.organisationId, ctx.user.id);
+        res.json(report);
+      } catch {
+        res.status(502).json({ error: 'Normalized parity verification failed.' });
       }
     }
   );

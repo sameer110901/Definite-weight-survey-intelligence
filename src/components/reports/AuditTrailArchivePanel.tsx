@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { AuditEvent, GeneratedReport } from '../../types/domain';
 import {
   createWorkspaceRepository,
+  type AuditMigrationStateInfo,
   type AuthoritativeAuditEventItem,
 } from '../../storage/workspaceRepository';
 import { StatusLabel } from '../InfoTooltip';
@@ -54,6 +55,9 @@ export const AuditTrailArchivePanel: React.FC<AuditTrailArchivePanelProps> = ({
   const [dbError, setDbError] = useState<string | null>(null);
   const [hasUnmigratedLegacy, setHasUnmigratedLegacy] = useState(false);
   const [unmigratedLegacyCount, setUnmigratedLegacyCount] = useState(0);
+  const [auditMigrationState, setAuditMigrationState] = useState<AuditMigrationStateInfo | null>(
+    null
+  );
   const [migratingLegacy, setMigratingLegacy] = useState(false);
   const [migrationMessage, setMigrationMessage] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -92,6 +96,7 @@ export const AuditTrailArchivePanel: React.FC<AuditTrailArchivePanelProps> = ({
         setDbTotal(res.total);
         setHasUnmigratedLegacy(res.hasUnmigratedLegacy);
         setUnmigratedLegacyCount(res.unmigratedLegacyCount);
+        setAuditMigrationState(res.auditMigrationState || null);
       });
     return () => {
       cancelled = true;
@@ -297,7 +302,7 @@ export const AuditTrailArchivePanel: React.FC<AuditTrailArchivePanelProps> = ({
           )}
         </div>
 
-        {isProd && hasUnmigratedLegacy && (
+        {isProd && hasUnmigratedLegacy && auditMigrationState?.status !== 'completed' && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-3 text-xs text-amber-900">
             <div>
               <strong>Unmigrated legacy audit history detected:</strong> {unmigratedLegacyCount}{' '}
@@ -317,6 +322,18 @@ export const AuditTrailArchivePanel: React.FC<AuditTrailArchivePanelProps> = ({
             )}
           </div>
         )}
+
+        {isProd &&
+          auditMigrationState?.status === 'completed' &&
+          auditMigrationState.unresolvedCount > 0 && (
+            <div className="border-b border-[#E2E8F0] bg-[#F8FAFC] px-5 py-2.5 text-xs text-[#475569]">
+              Legacy snapshot audit migration completed ({auditMigrationState.newlyImportedCount}{' '}
+              imported, {auditMigrationState.existingCanonicalMatches} matched existing ledger).{' '}
+              {auditMigrationState.unresolvedCount} record
+              {auditMigrationState.unresolvedCount === 1 ? '' : 's'} marked{' '}
+              <em>Legacy Imported</em> for review.
+            </div>
+          )}
 
         {migrationMessage && (
           <div className="border-b border-[#E2E8F0] bg-[#EAF2FA] px-5 py-2.5 text-xs text-[#10243A]">

@@ -479,10 +479,18 @@ export class OrgSwitchController {
       };
     }
 
-    const nextState = typeof updater === 'function' ? updater(this.state) : updater;
-    if (nextState === this.state) {
+    const rawNextState = typeof updater === 'function' ? updater(this.state) : updater;
+    if (rawNextState === this.state) {
       return { ok: true };
     }
+    // In Production mode, PostgreSQL audit_events is authoritative and derived server-side;
+    // never append new client-side auditEvents into AppState snapshots.
+    const nextState =
+      this.storageMode === 'production' &&
+      typeof updater === 'function' &&
+      rawNextState.auditEvents !== this.state.auditEvents
+        ? { ...rawNextState, auditEvents: this.state.auditEvents }
+        : rawNextState;
     this.state = nextState;
 
     if (this.storageMode === 'demo') {

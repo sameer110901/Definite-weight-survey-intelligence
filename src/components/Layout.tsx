@@ -51,6 +51,8 @@ export const Layout: React.FC<{
     workspaceViewState,
     selectedOrganisationId,
     authOrganisations,
+    appEnv,
+    supabaseProjectRef,
   } = useAppStore();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -62,7 +64,13 @@ export const Layout: React.FC<{
       ? activeCloudOrg?.organisationName || selectedOrganisationId || 'Cloud Organisation'
       : 'Definite Weight';
   const sidebarEnvLabel =
-    storageMode === 'production' ? 'Cloud Workspace' : 'Demo Workspace';
+    appEnv === 'staging'
+      ? storageMode === 'production'
+        ? 'STAGING · Cloud'
+        : 'STAGING Environment'
+      : storageMode === 'production'
+      ? 'Cloud Workspace'
+      : 'Demo Workspace';
   const workspaceLoadedForActions =
     storageMode === 'demo' || workspaceViewState === 'loaded';
 
@@ -128,8 +136,13 @@ export const Layout: React.FC<{
             <span>Environment:</span>
             <span
               className={`font-medium ${
-                storageMode === 'production' ? 'text-emerald-300' : 'text-amber-300'
+                appEnv === 'staging'
+                  ? 'text-amber-300'
+                  : storageMode === 'production'
+                  ? 'text-emerald-300'
+                  : 'text-amber-300'
               }`}
+              title={supabaseProjectRef ? `Project ref: ${supabaseProjectRef}` : undefined}
             >
               {sidebarEnvLabel}
             </span>
@@ -226,6 +239,19 @@ export const Layout: React.FC<{
                     DEMO DATA — NOT ACTUAL AIRLINE MEASUREMENTS
                   </span>
                 </>
+              )}
+
+              {appEnv === 'staging' && (
+                <span
+                  className="hidden rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-amber-900 xl:inline whitespace-nowrap"
+                  title={
+                    supabaseProjectRef
+                      ? `Staging environment connected to ${supabaseProjectRef}`
+                      : 'Staging environment active'
+                  }
+                >
+                  STAGING{supabaseProjectRef ? ` · ${supabaseProjectRef}` : ''}
+                </span>
               )}
             </div>
 

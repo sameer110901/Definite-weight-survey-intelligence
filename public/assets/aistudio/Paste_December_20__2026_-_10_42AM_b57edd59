@@ -1,0 +1,1065 @@
+# DEFINITE WEIGHT — STAGE F.2
+# DATABASE SECURITY CLOSURE, AUTHORITATIVE AUDIT REPAIR AND SUPABASE STAGING VALIDATION
+
+## PROJECT CONTEXT
+
+You are continuing development of the existing Definite Weight — Survey Intelligence Engine.
+
+Use the latest uploaded Stage F.1.1 ZIP as the sole source-code baseline.
+
+The previous release reports:
+
+- 106 automated tests passed.
+- TypeScript validation passed.
+- Frontend production build passed.
+- Backend production build passed.
+- HTTP development and production smoke tests passed.
+- Existing Stage F2 security migration preserved.
+- Database normalisation schema introduced.
+- Authoritative audit integration introduced.
+- Live Supabase execution is not yet verified.
+
+Your task is to close the remaining database security and audit consistency issues and prepare the application for real Supabase staging validation.
+
+This is NOT a rebuild.
+
+Do not redesign the application.
+
+Do not remove existing pages or functionality.
+
+Do not weaken the existing 106 test scenarios.
+
+## SECTION 1 — PROTECT THE EXISTING RELEASE
+
+Before modifying any code:
+
+1. Verify the current ZIP and source version.
+2. Create a backup.
+3. Run the existing test suite.
+4. Record all 106 baseline test scenarios and results.
+5. Run TypeScript checks.
+6. Run frontend and backend production builds.
+7. Save the baseline report.
+
+Use the existing Bun lockfile and repository scripts.
+
+Use:
+
+`bun install --frozen-lockfile`
+
+`bun run test`
+
+`bun run lint`
+
+`bun run build`
+
+Inspect `package.json` before deciding the exact test commands.
+
+Do not use npm ci when no compatible package-lock.json exists.
+
+Preserve:
+
+- All 10 existing application pages.
+- Dashboard and survey workflows.
+- Sampling planner.
+- Passenger and baggage data collection.
+- Smart Station simulator.
+- Data-quality engine.
+- Statistical analysis.
+- Compliance evidence.
+- PDF exports.
+- Audit history.
+- Existing role-based permissions.
+- Demo mode.
+- Supabase authentication.
+- Cloud workspace repository.
+- Existing SQL migration history.
+
+Do not modify existing applied migrations.
+
+In particular, preserve the SHA-256 checksum of:
+
+`supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql`
+
+Also preserve the checksums of the previously applied Stage F.1 migrations.
+
+All changes to deployed database schemas must be delivered through new additive, version-controlled SQL migrations.
+
+Do not run migrations against production from the AI Studio environment.
+
+## SECTION 2 — P0 SECURITY ISSUE 1: SECURE verify_normalized_parity()
+
+File:
+
+`supabase/migrations/202612200002_stage_f1_normalized_tables.sql`
+
+Function:
+
+`public.verify_normalized_parity(p_organisation_id text)`
+
+### Current weakness
+
+This function is declared:
+
+- SECURITY DEFINER.
+- Granted to authenticated.
+- Capable of returning snapshot and normalised passenger/baggage counts.
+- Capable of returning passenger and baggage mass totals.
+- Capable of exposing cross-organisation integrity information.
+
+It currently accepts an organisation ID but does not independently verify that the authenticated user belongs to that organisation.
+
+### Required solution
+
+Make parity verification an authorised server-side administrative operation.
+
+Preferred architecture:
+
+Browser
+→ Authenticated Express endpoint
+→ Session verification
+→ Organisation membership verification
+→ Role verification
+→ Restricted Supabase database RPC
+→ Parity result returned to authorised user.
+
+### Database privileges
+
+Create a new additive migration.
+
+Revoke execution of `verify_normalized_parity(text)` from:
+
+- PUBLIC.
+- anon.
+- authenticated.
+
+Grant execution only to the backend's privileged service role.
+
+Do not expose a database secret key to the browser.
+
+Do not add a new public endpoint that simply forwards arbitrary organisation IDs to the SQL function.
+
+### Function validation
+
+Modify the function signature or internal design so that it can verify a server-verified requesting user ID and the target organisation.
+
+Requirements:
+
+1. Reject missing requester identity.
+2. Check active membership in the target organisation.
+3. Verify the membership role.
+4. Restrict parity inspection to authorised roles, preferably Administrator and Survey Manager.
+5. Reject inactive memberships.
+6. Reject organisation mismatches.
+7. Ensure the requesting user can only obtain a parity report for an organisation they are authorised to manage.
+8. Return no aggregate values if authorisation fails.
+
+Because the function will be called through a trusted service-role client, do not assume auth.uid() represents the end user.
+
+The Express endpoint must obtain the actual user ID from its verified server-side session and pass it to the database function.
+
+The SQL function must independently check that the supplied user remains an active member of the requested organisation.
+
+Never trust a user ID, role or organisation ID supplied by an unauthenticated browser request.
+
+### Backend implementation
+
+Create or update a dedicated endpoint, for example:
+
+`POST /api/admin/workspaces/verify-normalized-parity`
+
+The endpoint must:
+
+- Require a valid HttpOnly cookie session.
+- Verify the user.
+- Verify active organisation membership.
+- Verify Administrator or Survey Manager permission.
+- Check that the selected organisation matches the verified request context.
+- Invoke the restricted database function.
+- Return only the result for that authorised organisation.
+
+Add rate limiting and structured error handling.
+
+Do not return SQL stack traces to the frontend.
+
+### Required adversarial tests
+
+Test the following using actual authenticated user requests:
+
+A. Administrator A requests parity for Organisation A.
+
+Expected: authorised.
+
+B. Administrator A requests parity for Organisation B.
+
+Expected: denied.
+
+C. Data Collector A requests parity for Organisation A.
+
+Expected: denied.
+
+D. Reviewer A requests parity for Organisation A.
+
+Expected: denied.
+
+E. Unauthenticated user requests parity.
+
+Expected: denied.
+
+F. User directly invokes the SQL RPC through PostgREST using their authenticated JWT.
+
+Expected: permission denied.
+
+G. User supplies another user's ID.
+
+Expected: denied.
+
+H. Organisation membership has been revoked.
+
+Expected: denied, even when an old application session remains active.
+
+Do not use only mocked tests. Prepare the real staging database tests described later.
+
+## SECTION 3 — P0 SECURITY ISSUE 2: SECURE save_workspace_with_audit()
+
+Files:
+
+- `supabase/migrations/202612200001_stage_f1_authoritative_audit.sql`
+- `src/server/supabaseWorkspace.ts`
+- `server.ts`
+
+Function:
+
+`public.save_workspace_with_audit(...)`
+
+### Current weakness
+
+The SQL function is executable by authenticated users.
+
+It accepts:
+
+`p_audit_events jsonb`
+
+An authenticated user can potentially call the RPC directly and submit fabricated audit actions or summaries.
+
+The existing database checks user identity and organisation membership, but that does not make every caller-supplied audit action truthful.
+
+### Required architecture
+
+Move this RPC to a trusted server-only execution model.
+
+The browser must never call it directly.
+
+The server must:
+
+1. Verify the HttpOnly session.
+2. Obtain the user ID from the authenticated session.
+3. Obtain current organisation membership from the database.
+4. Derive the active role.
+5. Check organisation-level and section-level RBAC.
+6. Load the previous workspace revision.
+7. Validate the submitted workspace changes.
+8. Derive authoritative audit events from validated server-side before/after data.
+9. Invoke the database RPC through a server-only Supabase privileged client.
+10. Return the committed result.
+
+### SQL privilege change
+
+Use a new additive migration.
+
+Revoke execute privileges on the current RPC signature from:
+
+- PUBLIC.
+- anon.
+- authenticated.
+
+Grant execute only to the appropriate server-only service role.
+
+Also inspect and revoke inappropriate privileges on overloaded function signatures, if any exist.
+
+Do not leave an alternative authenticated RPC with equivalent privileges.
+
+### Service-role security
+
+Use the Supabase secret key or existing service-role credential only inside the Express server.
+
+Do not:
+
+- Prefix it with VITE_.
+- Send it to the browser.
+- Return it through any API endpoint.
+- Store it in React state.
+- Commit it to source control.
+- Include it in logs.
+- Put it in an AI Studio prompt containing source-code values.
+
+The service-role client bypasses RLS, so every privileged backend operation must have explicit session, membership and permission verification before it executes.
+
+### Backward-compatible key configuration
+
+The current project uses:
+
+- SUPABASE_URL
+- SUPABASE_ANON_KEY
+- SUPABASE_SERVICE_ROLE_KEY
+- VITE_SUPABASE_URL
+- VITE_SUPABASE_ANON_KEY
+
+Update configuration carefully.
+
+Prefer supporting the modern:
+
+- SUPABASE_URL
+- SUPABASE_PUBLISHABLE_KEY
+- SUPABASE_SECRET_KEY
+
+Allow temporary compatibility fallbacks to:
+
+- SUPABASE_ANON_KEY
+- SUPABASE_SERVICE_ROLE_KEY
+
+Use the appropriate publishable key for public/browser-safe configuration.
+
+Use the secret key only on the backend.
+
+Never place the secret key in any VITE variable.
+
+Do not break existing staging or development installations that still use legacy variable names.
+
+### SQL function validation
+
+Although the RPC is restricted to the server, keep strong database-side checks.
+
+The function must verify:
+
+- Supplied actor exists.
+- Actor has active organisation membership.
+- Actor role is valid.
+- Requesting organisation matches active membership.
+- Expected revision is correct.
+- Payload schema version is supported.
+- Required audit events are present.
+- Audit actor is derived from the verified backend context.
+- Audit role is derived from active membership.
+- Correction events contain the appropriate original-event reference and reason.
+- Duplicate event IDs are rejected.
+- Organisation relationships are valid.
+
+Retain section-level permission checks in PostgreSQL.
+
+Do not rely only on Express validation.
+
+### Audit event derivation
+
+Do not allow the browser to submit arbitrary `p_audit_events`.
+
+Derive the events from the validated workspace difference on the server.
+
+For sensitive business operations, use specific typed endpoints or domain commands.
+
+Examples:
+
+- Survey created.
+- Survey archived.
+- Measurement added.
+- Measurement corrected.
+- Quality review completed.
+- Sampling plan changed.
+- Equipment calibration updated.
+- Evidence approved.
+
+A generic client-supplied string such as "Survey Approved" must not create an authoritative approval event by itself.
+
+An approval event must correspond to a real validated state transition and authorised approval action.
+
+Do not allow an Administrator or any other role to fabricate the audit history merely because it has broad workspace privileges.
+
+### Transactional integrity
+
+The workspace modification and associated audit entries must occur in the same PostgreSQL transaction.
+
+If audit insertion fails:
+
+- The workspace change must roll back.
+- No partial workspace save must occur.
+- The API must return an explicit failure.
+- The UI must display that the operation was not committed.
+
+If optimistic locking detects a revision conflict:
+
+- No workspace mutation.
+- No associated audit event.
+- Return HTTP 409.
+
+### Direct-call security tests
+
+Using the actual staging database:
+
+1. Authenticated Data Collector calls the RPC directly.
+2. Authenticated Administrator calls the RPC directly.
+3. Unauthenticated user calls the RPC.
+4. Browser attempts to access the privileged function.
+5. Service-role backend calls the function after successful session validation.
+6. Backend supplies an incorrect actor identity.
+7. Backend supplies an organisation for which the actor has no active membership.
+8. Backend attempts an unauthorised section modification.
+9. Audit insert is deliberately rejected during a workspace save.
+
+Expected:
+
+- Direct authenticated calls must be denied.
+- Only the trusted backend execution path may perform the operation.
+- Invalid actors and memberships must fail.
+- Any audit failure must roll back the workspace mutation.
+
+## SECTION 4 — P0: STOP AUDIT-HISTORY DUPLICATION
+
+Files:
+
+- `src/store/useAppStore.tsx`
+- `src/storage/workspaceRepository.ts`
+- `src/server/supabaseWorkspace.ts`
+- `server.ts`
+- `src/components/reports/AuditTrailArchivePanel.tsx`
+- `src/pages/SettingsPage.tsx`
+
+### Current problem
+
+The application still maintains two audit-history mechanisms:
+
+1. Embedded `auditEvents` inside AppState and workspace snapshots.
+2. Dedicated PostgreSQL `audit_events` table.
+
+Many AppState mutation handlers continue executing:
+
+`auditEvents: [evt, ...prev.auditEvents]`
+
+In production, the server also derives an authoritative event from the validated workspace difference.
+
+These events can have different IDs even when they represent the same business action.
+
+The audit page then compares embedded IDs with database IDs and can continually report new embedded events as unmigrated legacy records.
+
+This must stop.
+
+### Required architecture
+
+Implement two explicitly separated audit modes.
+
+#### DEMO MODE
+
+Continue using local embedded audit history.
+
+The existing Demo workspace must not require Supabase.
+
+All original demo audit functionality must continue working.
+
+#### PRODUCTION MODE
+
+Use the PostgreSQL `audit_events` ledger as the only authoritative source of new audit history.
+
+New production audit events must not be added to the embedded `AppState.auditEvents` array.
+
+The frontend must retrieve production history from the authenticated audit API.
+
+Do not use the embedded array as the source for new production audit events.
+
+### Audit migration before disabling legacy history
+
+Existing embedded history may contain genuine historical records.
+
+Do not simply delete or clear it.
+
+Implement a controlled one-time historical migration.
+
+The migration must:
+
+1. Load the existing organisation workspace.
+2. Calculate a deterministic source checksum.
+3. Inspect embedded historical audit entries.
+4. Check which IDs already exist in `audit_events`.
+5. Check whether a high-confidence corresponding authoritative server event already exists.
+6. Import unmatched historical events as legacy-imported records.
+7. Preserve original IDs wherever possible.
+8. Preserve original timestamps.
+9. Preserve available action and entity references.
+10. Preserve previous and new values when available.
+11. Avoid inventing verified actor identities.
+12. Mark unverified historical authorship clearly.
+13. Produce an import summary.
+14. Verify source and destination record counts.
+15. Record the migration outcome.
+
+### Important: safe deduplication
+
+Do not use a loose fuzzy match based only on:
+
+- Action name.
+- Entity ID.
+- Similar timestamp.
+- Similar summary text.
+
+Those fields may represent different legitimate actions.
+
+Create a deterministic legacy-event reconciliation process.
+
+Use a high-confidence matching strategy, preferably with a persistent mapping table.
+
+Suggested table:
+
+`legacy_audit_event_mappings`
+
+Fields:
+
+- Organisation ID.
+- Legacy event ID.
+- Canonical audit event ID.
+- Mapping method.
+- Match confidence.
+- Source checksum.
+- Migration timestamp.
+- Reviewer status.
+
+Add a uniqueness constraint on organisation ID plus legacy event ID.
+
+If the same event already exists in the authoritative ledger:
+
+- Create a mapping.
+- Do not create a duplicate event.
+
+If the system cannot establish a high-confidence match:
+
+- Preserve it as a clearly labelled legacy-imported event.
+- Do not delete it.
+- Do not silently merge it with another action.
+
+### Migration state
+
+Introduce a table or equivalent controlled organisation-scoped migration state.
+
+For example:
+
+`audit_migration_state`
+
+Store:
+
+- Organisation ID.
+- Source snapshot checksum.
+- Total source events.
+- Already-existing matches.
+- Newly imported events.
+- Unresolved events.
+- Completion status.
+- Completed timestamp.
+- Migrated by.
+- Migration version.
+
+Enforce:
+
+- One active successful migration per source checksum.
+- Idempotent repeated attempts.
+- No untracked deletion.
+- No migration while another migration is in progress.
+
+Only authorised Administrator or Survey Manager roles may initiate or approve the migration.
+
+### Stop new embedded audit events in production
+
+After existing legacy events have been successfully migrated and verified:
+
+- Stop appending new embedded audit events during cloud production mutations.
+- Preserve the existing mutation API compatibility where necessary.
+- Introduce a central production-aware state sanitisation strategy.
+- Preserve demo-mode event creation.
+- Exclude migrated embedded history from subsequent production workspace snapshots or replace the field with an empty legacy-compatible structure.
+- Never overwrite the authoritative PostgreSQL ledger with client state.
+
+Do not manually edit dozens of independent mutation handlers if the same behaviour can be safely handled through a central, tested state update or serialization boundary.
+
+However, ensure that all new events are still generated by the validated server-side business operation.
+
+### Audit display
+
+In production:
+
+- Read only from PostgreSQL.
+- Use pagination.
+- Show imported legacy events with a clear label.
+- Show verified actor versus unverified legacy actor.
+- Show correction links and reason.
+- Do not combine the database event list with the embedded state array.
+- Do not report newly generated production events as unmigrated legacy events.
+
+In Demo mode:
+
+- Continue reading local embedded events.
+
+### Required duplication tests
+
+Test:
+
+A. One embedded legacy event already has a corresponding database event.
+
+Expected: one visible canonical event.
+
+B. One embedded historical event has no corresponding database event.
+
+Expected: one imported legacy event.
+
+C. Migration is executed twice.
+
+Expected: no duplicate events.
+
+D. A new cloud survey is created.
+
+Expected: one authoritative database event and zero new embedded production events.
+
+E. A passenger measurement is added.
+
+Expected: one authoritative database event and no duplicated embedded event.
+
+F. A survey is edited several times.
+
+Expected: correct distinct audit events, not duplicate migration warnings.
+
+G. A historical event cannot be confidently matched.
+
+Expected: preserve it as legacy-unverified and request review rather than silently deleting it.
+
+H. A production audit save fails.
+
+Expected: workspace save rolls back.
+
+I. Demo mode creates a new survey.
+
+Expected: existing embedded demo audit history still works.
+
+## SECTION 5 — P1: CREATE A REAL SUPABASE STAGING ENVIRONMENT
+
+Prepare the codebase to connect to a separate Supabase staging project.
+
+Do not create a production database from this prompt.
+
+Do not reuse production credentials.
+
+Do not assume the SQL migration has executed merely because the migration file exists.
+
+### Environment separation
+
+Support two explicitly separated configurations.
+
+DEMO / LOCAL:
+- Demo storage.
+- Synthetic seed records.
+- No real database requirement.
+
+STAGING:
+- Separate Supabase project.
+- Dedicated staging URL.
+- Dedicated publishable key.
+- Dedicated server-side secret key.
+- Synthetic organisation data.
+- Real database authentication and RLS tests.
+
+PRODUCTION:
+- Not configured or modified during this stage.
+- No production credentials.
+- No production migrations.
+
+Add startup safeguards.
+
+The server must display which environment it is using.
+
+It must refuse to start staging tests when the configured URL or project reference points to an explicitly prohibited production project.
+
+Do not log secrets.
+
+Do not infer production/staging identity merely from a display name; use an explicit configured environment identifier and approved project reference.
+
+### Required configuration
+
+Update `.env.example` with placeholders only.
+
+Include:
+
+`APP_ENV=staging`
+
+`SUPABASE_URL=`
+
+`SUPABASE_PUBLISHABLE_KEY=`
+
+`SUPABASE_SECRET_KEY=`
+
+If legacy aliases remain supported:
+
+`SUPABASE_ANON_KEY=`
+
+`SUPABASE_SERVICE_ROLE_KEY=`
+
+Use the safe publishable key in browser configuration only where required.
+
+Keep the secret key exclusively in the Express server.
+
+Never commit real credentials.
+
+Never print secret values during environment diagnostics.
+
+### Supabase setup documentation
+
+Create:
+
+`docs/STAGING_ENVIRONMENT_SETUP.md`
+
+Include:
+
+- Creating a separate Supabase staging project.
+- Selecting the appropriate EU region.
+- Retrieving the staging project reference.
+- Configuring project keys.
+- Applying migrations.
+- Creating test users.
+- Creating organisations.
+- Adding membership records.
+- Loading synthetic airline data.
+- Running security tests.
+- Resetting the staging environment.
+- Checking migration status.
+- Clearing test records.
+- Keeping production separate.
+
+Document each manual step clearly.
+
+## SECTION 6 — P1: STAGING DATABASE MIGRATIONS
+
+Use the existing SQL migration directory.
+
+Do not edit applied migrations.
+
+Create additional timestamped SQL migrations for:
+
+1. Parity verification access control.
+2. Restricted workspace/audit RPC execution.
+3. Audit migration-state storage.
+4. Legacy-to-authoritative event mapping.
+5. Any required audit uniqueness constraints.
+6. Any required supporting indexes.
+
+Ensure the migrations are:
+
+- Additive.
+- Repeatable where possible.
+- Safe against existing staging data.
+- Transactionally consistent.
+- Documented.
+- Reversible or accompanied by a clear recovery strategy.
+
+Preserve the Stage F2 migration checksum.
+
+Preserve all historical audit data.
+
+Do not execute the migrations from AI Studio unless the user has explicitly configured the staging target and authorised deployment.
+
+Before applying them, produce a migration summary showing:
+
+- New functions.
+- Replaced function signatures.
+- Permission changes.
+- New tables.
+- New indexes.
+- Any destructive operations.
+
+Destructive changes are prohibited without an explicit backup and approval.
+
+## SECTION 7 — P1: CREATE TWO SYNTHETIC AIRLINE ORGANISATIONS
+
+Create a staging-only test structure.
+
+Organisation A:
+
+`Northstar Airways — STAGING`
+
+Organisation B:
+
+`Bluewing Airways — STAGING`
+
+Both are fictional organisations.
+
+Do not use real airline passenger records.
+
+### Suggested test users
+
+Organisation A:
+
+- Admin A.
+- Survey Manager A.
+- Data Collector A.
+- Data Analyst A.
+- Reviewer A.
+
+Organisation B:
+
+- Admin B.
+- Data Collector B.
+
+All test accounts must be dedicated staging users.
+
+Use unique test accounts and strong passwords stored outside the codebase.
+
+Memberships must be created with the correct organisation IDs and roles.
+
+Never give a user membership in the other organisation unless an explicit multi-organisation test requires it.
+
+### Synthetic surveys
+
+Create at least:
+
+Organisation A:
+- One Passenger Weight Survey.
+- One Checked Baggage Survey.
+- One Combined Passenger and Baggage Survey.
+
+Organisation B:
+- One independent Passenger Weight Survey.
+
+Generate synthetic data:
+
+- 2,000 or more passenger observations for relevant sample-volume tests.
+- 2,000 or more checked-baggage observations.
+- Multiple unique flight instances.
+- Multiple routes.
+- Multiple operating dates.
+- Multiple seasons.
+- Male and female categories.
+- Appropriate sampling metadata.
+- Valid and invalid test equipment.
+- Calibration records.
+- Selected excluded observations.
+- Data-quality warnings.
+
+For alternative-ratio testing, use at least 100 explicitly identified synthetic flight instances with complete synthetic flight-level passenger-category records.
+
+Mark all datasets as synthetic.
+
+Do not include real names, passports, PNRs, addresses or other personal data.
+
+Use deterministic random seeds so the test dataset can be recreated exactly.
+
+## SECTION 8 — P1: REAL STAGING SECURITY TESTS
+
+These tests must run against the actual Supabase staging project, not only mocked repositories.
+
+### Organisation isolation
+
+As Admin A:
+
+- Read Organisation A.
+- Read Organisation B.
+- Request parity for Organisation A.
+- Request parity for Organisation B.
+- Access Organisation B's audit history.
+- Attempt to save Organisation B data.
+
+As Admin B:
+
+- Read Organisation B.
+- Access Organisation A.
+- Attempt cross-organisation access.
+
+Expected:
+
+Each user can only access the organisation they are authorised to access.
+
+### Direct RPC security
+
+Test direct PostgREST invocation of:
+
+`verify_normalized_parity`
+
+and:
+
+`save_workspace_with_audit`
+
+using:
+
+- Anon/publishable key without authentication.
+- Authenticated Data Collector JWT.
+- Authenticated Administrator JWT.
+- Authenticated Reviewer JWT.
+
+Expected:
+
+All direct browser/user RPC calls must be denied if the functions are server-only.
+
+Then test the authorised Express endpoint.
+
+Expected:
+
+The Express endpoint authenticates the user, verifies the organisation and role, and invokes the privileged database function safely.
+
+### Role testing
+
+Verify:
+
+- Administrator can manage authorised organisation functions.
+- Survey Manager can manage permitted survey workflows.
+- Data Collector can create permitted measurement entries.
+- Data Analyst can analyse permitted data without changing raw data.
+- Reviewer remains read-only.
+
+Try direct database access as well as UI actions.
+
+### Audit integrity
+
+Verify:
+
+- Existing legacy history is migrated.
+- Re-running the migration creates no duplicates.
+- New production actions create authoritative events only.
+- Embedded production events are not reintroduced.
+- Audit actor identity is correct.
+- Historical entries cannot be modified or deleted.
+- Corrections reference original events.
+- Unverified legacy actors remain labelled unverified.
+- Cross-organisation events cannot be created.
+
+### Storage integrity
+
+Verify:
+
+- Workspace save.
+- Revision conflict.
+- Organisation switch.
+- Empty organisation.
+- Migration rollback.
+- Audit write failure.
+- Snapshot and normalised-table parity.
+- Referential integrity.
+
+Do not mark any real database test as passed if it was executed only through mocks.
+
+## SECTION 9 — P1: COMPLETE NORMALISED DATABASE PARITY
+
+Review the existing:
+
+`verify_normalized_parity()`
+
+Do not allow parity checks for an unauthorised organisation.
+
+Expand the parity process to verify:
+
+- Survey counts.
+- Passenger measurement counts.
+- Baggage measurement counts.
+- Passenger mass totals.
+- Baggage mass totals.
+- Stable record identifiers.
+- Survey relationships.
+- Organisation relationships.
+- Device relationships.
+- Calibration relationships where applicable.
+- Sampling-plan references.
+- Duplicate records.
+- Missing records.
+
+Calculate deterministic source and destination checksums.
+
+Do not rely only on row counts and total mass because two different datasets can have identical counts and totals.
+
+Return a clear parity report:
+
+- PASS.
+- FAIL.
+- INCOMPLETE.
+- REVIEW REQUIRED.
+
+Do not switch the application to normalised reads unless all mandatory parity checks pass.
+
+Preserve the existing snapshot as a recoverable source until migration is formally approved.
+
+## SECTION 10 — PERFORMANCE AND REGRESSION TESTING
+
+Preserve the original 106 test scenarios.
+
+Add new automated tests for:
+
+- Parity access control.
+- Direct RPC rejection.
+- Server-only RPC execution.
+- Audit idempotency.
+- Audit migration state.
+- Legacy event reconciliation.
+- Production audit-only persistence.
+- Demo audit preservation.
+- Cross-organisation isolation.
+- Role-level permissions.
+- Actual staging API operations.
+- Database failure rollback.
+- Normalised parity.
+- Synthetic survey persistence.
+- Two-organisation isolation.
+
+Run:
+
+`bun install --frozen-lockfile`
+
+`bun run test`
+
+`bun run lint`
+
+`bun run build`
+
+Perform production smoke tests.
+
+Do not reduce the test count or weaken original assertions.
+
+The target is at least 106 original test scenarios preserved, plus newly added tests.
+
+## SECTION 11 — FINAL REPORT AND STOP CONDITIONS
+
+Produce:
+
+1. Complete updated source ZIP.
+2. New SQL migrations.
+3. Updated database security documentation.
+4. Updated audit migration documentation.
+5. Updated staging setup guide.
+6. Two-organisation test dataset.
+7. Automated test report.
+8. Live Supabase test report.
+9. Migration parity report.
+10. Remaining limitations.
+
+Separate every result into:
+
+- Source-code implementation verified.
+- Local automated test passed.
+- Live Supabase staging test passed.
+- Blocked due to missing credentials.
+- Blocked due to infrastructure.
+- Not implemented.
+
+Do not report a mocked test as a live database test.
+
+Do not report a SQL file as applied simply because it exists.
+
+Do not report a staging environment as connected until its project identity has been confirmed.
+
+If staging credentials are unavailable, finish all code, unit and simulated integration work, but stop before claiming live deployment readiness.
+
+## FINAL DIRECTIVE
+
+Make the smallest safe change that solves each issue.
+
+Preserve the existing application.
+
+Preserve historical evidence.
+
+Keep production credentials completely separate from staging.
+
+Make audit history genuinely authoritative.
+
+Prevent cross-organisation data access.
+
+Verify the database using real staging accounts.
+
+**Do not chase feature count. Deliver a secure, auditable and testable aviation survey application.**

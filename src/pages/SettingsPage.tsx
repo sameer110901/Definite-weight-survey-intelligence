@@ -21,6 +21,11 @@ import {
   detectLocalWorkspaces,
   type DetectedLocalWorkspace,
 } from '../storage/localMigration';
+import {
+  createWorkspaceRepository,
+  type AuditMigrationStateInfo,
+  type AuthoritativeAuditEventItem,
+} from '../storage/workspaceRepository';
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -61,12 +66,22 @@ export const SettingsPage: React.FC = () => {
   const [confirmReset, setConfirmReset] = useState(false);
   const [storageStatus, setStorageStatus] = useState<{
     mode: string;
+    appEnv?: string;
+    supabaseProjectRef?: string | null;
+    stagingGuardrailOk?: boolean;
+    stagingGuardrailError?: string | null;
     supabaseConfigured: boolean;
     authConfigured: boolean;
     message: string;
     missingEnvVars: string[];
   } | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
+  const [dbAuditEvents, setDbAuditEvents] = useState<AuthoritativeAuditEventItem[]>([]);
+  const [dbAuditTotal, setDbAuditTotal] = useState(0);
+  const [dbAuditMigrationState, setDbAuditMigrationState] =
+    useState<AuditMigrationStateInfo | null>(null);
+  const [dbAuditLoading, setDbAuditLoading] = useState(false);
+  const [dbAuditError, setDbAuditError] = useState<string | null>(null);
   const [localWorkspaces, setLocalWorkspaces] = useState<DetectedLocalWorkspace[]>([]);
   const [targetOrgId, setTargetOrgId] = useState(
     selectedOrganisationId ||
@@ -104,6 +119,46 @@ export const SettingsPage: React.FC = () => {
   useEffect(() => {
     refreshStorageAndLocal();
   }, []);
+
+  useEffect(() => {
+    if (storageMode !== 'production' || !selectedOrganisationId) {
+      setDbAuditEvents([]);
+      setDbAuditTotal(0);
+      setDbAuditMigrationState(null);
+      setDbAuditError(null);
+      return;
+    }
+    let cancelled = false;
+    setDbAuditLoading(true);
+    setDbAuditError(null);
+    const repo = createWorkspaceRepository({
+      mode: 'production',
+      organisationId: selectedOrganisationId,
+      useCookieSession: true,
+    });
+    void repo
+      .listAuditEvents({ page: 1, pageSize: 40 })
+      .then((res) => {
+        if (cancelled) return;
+        setDbAuditLoading(false);
+        if (!res.ok) {
+          setDbAuditError(res.error || 'Failed to load authoritative audit trail.');
+          return;
+        }
+        setDbAuditEvents(res.events);
+        setDbAuditTotal(res.total);
+        setDbAuditMigrationState(res.auditMigrationState || null);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDbAuditLoading(false);
+          setDbAuditError('Failed to load authoritative audit trail.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [storageMode, selectedOrganisationId, cloudRevision]);
 
   // Sync local form drafts whenever store resets or workspace backup is imported
   useEffect(() => {
@@ -544,20 +599,36 @@ export const SettingsPage: React.FC = () => {
 
         <div
           className={`mt-4 rounded-md border px-3.5 py-2.5 text-xs ${
-            storageStatus?.supabaseConfigured
-              ? 'border-sky-200 bg-sky-50 text-[#10243A]'
+            storageStatus?.stagingGuardrailOk === false
+              ? 'border-red-300 bg-red-50 text-red-950'
+              : storageStatus?.supabaseConfigured
+              ? storageStatus?.appEnv === 'staging'
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-sky-200 bg-sky-50 text-[#10243A]'
               : 'border-amber-200 bg-amber-50 text-amber-950'
           }`}
         >
-          <div className="font-semibold">
-            {storageStatus?.supabaseConfigured
-              ? 'Supabase PostgreSQL Configured (Authentication Required)'
-              : 'DEMO — Local Browser Storage Only (Central Database Not Configured)'}
+          <div className="flex flex-wrap items-center gap-2 font-semibold">
+            <span>
+              {storageStatus?.supabaseConfigured
+                ? 'Supabase PostgreSQL Configured (Authentication Required)'
+                : 'DEMO — Local Browser Storage Only (Central Database Not Configured)'}
+            </span>
+            {storageStatus?.appEnv === 'staging' && (
+              <span className="rounded border border-amber-300 bg-white px-1.5 py-0.5 text-[10px] font-bold tracking-wide text-amber-900">
+                STAGING{storageStatus.supabaseProjectRef ? ` · ${storageStatus.supabaseProjectRef}` : ''}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-[11px] leading-relaxed">
             {storageStatus?.message ||
               'Unable to confirm server storage status. Treat all current edits as local to this browser only.'}
           </p>
+          {storageStatus?.stagingGuardrailError && (
+            <p className="mt-1 text-[11px] font-semibold text-[#C74646]">
+              {storageStatus.stagingGuardrailError}
+            </p>
+          )}
           {storageStatus && storageStatus.missingEnvVars.length > 0 && (
             <p className="mt-1 font-mono text-[11px]">
               Missing server env vars: {storageStatus.missingEnvVars.join(', ')}
@@ -1223,39 +1294,109 @@ export const SettingsPage: React.FC = () => {
 
       {/* Audit History */}
       <section className="rounded-lg border border-[#E2E8F0] bg-white p-5">
-        <h2 className="mb-3 text-base font-semibold text-[#172B3A]">
-          System Audit History ({state.auditEvents.length} events)
-        </h2>
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[780px] border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B]">
-                <th className="py-2 pr-3">Timestamp</th>
-                <th className="py-2 pr-3">Action</th>
-                <th className="py-2 pr-3">User · Role</th>
-                <th className="py-2 pr-3">Entity</th>
-                <th className="py-2">Audit Summary</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E2E8F0]">
-              {state.auditEvents.slice(0, 40).map((evt) => (
-                <tr key={evt.id}>
-                  <td className="py-2 pr-3 font-mono text-[11px] text-[#64748B] whitespace-nowrap">
-                    {new Date(evt.timestamp).toLocaleString('en-GB')}
-                  </td>
-                  <td className="py-2 pr-3">
-                    <StatusLabel status={evt.actionType} />
-                  </td>
-                  <td className="py-2 pr-3 whitespace-nowrap">
-                    {evt.userName} ({evt.userRole})
-                  </td>
-                  <td className="py-2 pr-3 font-mono text-[11px] text-[#10243A]">{evt.entityId}</td>
-                  <td className="py-2 text-[#172B3A]">{evt.summary}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-[#172B3A]">
+              {storageMode === 'production' && selectedOrganisationId
+                ? `Authoritative Audit History (${dbAuditTotal} PostgreSQL events)`
+                : `System Audit History (${state.auditEvents.length} events)`}
+            </h2>
+            {storageMode === 'production' &&
+              selectedOrganisationId &&
+              dbAuditMigrationState?.status === 'completed' && (
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Legacy snapshot migration completed ({dbAuditMigrationState.newlyImportedCount} imported,{' '}
+                  {dbAuditMigrationState.existingCanonicalMatches} deduplicated).
+                </p>
+              )}
+          </div>
         </div>
+        {storageMode === 'production' && selectedOrganisationId ? (
+          dbAuditLoading ? (
+            <p className="py-6 text-center text-xs text-[#64748B]">
+              Loading authoritative PostgreSQL audit trail…
+            </p>
+          ) : dbAuditError ? (
+            <p className="py-6 text-center text-xs text-[#C74646]">{dbAuditError}</p>
+          ) : dbAuditEvents.length === 0 ? (
+            <p className="py-6 text-center text-xs text-[#64748B]">
+              No authoritative database audit records found for this organisation yet.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B]">
+                    <th className="py-2 pr-3">Timestamp</th>
+                    <th className="py-2 pr-3">Action</th>
+                    <th className="py-2 pr-3">Actor · Role</th>
+                    <th className="py-2 pr-3">Entity</th>
+                    <th className="py-2">Audit Summary</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E2E8F0]">
+                  {dbAuditEvents.map((evt) => (
+                    <tr key={evt.id}>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-[#64748B] whitespace-nowrap">
+                        {new Date(evt.occurredAt).toLocaleString('en-GB')}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <StatusLabel status={evt.action} />
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        {evt.isLegacyImported ? (
+                          <span className="text-amber-900">
+                            {evt.legacyActorName || 'Unverified Legacy Actor'} · Legacy Imported (
+                            {evt.legacyActorRole || 'Unknown'})
+                          </span>
+                        ) : (
+                          <span>
+                            {evt.actorId} ({evt.actorRole || 'Member'})
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-3 font-mono text-[11px] text-[#10243A]">
+                        {evt.entityId}
+                      </td>
+                      <td className="py-2 text-[#172B3A]">{evt.summary || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[780px] border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] text-[11px] font-semibold text-[#64748B]">
+                  <th className="py-2 pr-3">Timestamp</th>
+                  <th className="py-2 pr-3">Action</th>
+                  <th className="py-2 pr-3">User · Role</th>
+                  <th className="py-2 pr-3">Entity</th>
+                  <th className="py-2">Audit Summary</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {state.auditEvents.slice(0, 40).map((evt) => (
+                  <tr key={evt.id}>
+                    <td className="py-2 pr-3 font-mono text-[11px] text-[#64748B] whitespace-nowrap">
+                      {new Date(evt.timestamp).toLocaleString('en-GB')}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <StatusLabel status={evt.actionType} />
+                    </td>
+                    <td className="py-2 pr-3 whitespace-nowrap">
+                      {evt.userName} ({evt.userRole})
+                    </td>
+                    <td className="py-2 pr-3 font-mono text-[11px] text-[#10243A]">{evt.entityId}</td>
+                    <td className="py-2 text-[#172B3A]">{evt.summary}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* Confirm Reset Demo Workspace */}

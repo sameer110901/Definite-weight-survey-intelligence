@@ -3,13 +3,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { createHash } from 'node:crypto';
 import { createServerApp } from '../../server.ts';
 import {
   buildStorageStatusReport,
+  buildSupabasePrivilegedHeaders,
+  buildSupabasePublicHeaders,
+  deriveAuditEventsFromWorkspaceDiff,
   InMemoryTestWorkspaceBackend,
   readSupabaseServerConfig,
   TelemetryPersistenceQueue,
   validateAuditEventAppend,
+  validateStartupEnvironment,
   validateWorkspaceWritePermissions,
   verifySupabaseAccessToken,
   type SupabaseServerConfig,
@@ -19,6 +24,7 @@ import {
   __resetRefreshStateForTests,
   createWorkspaceRepository,
 } from '../storage/workspaceRepository.ts';
+import { buildTwoOrgSyntheticStagingDataset } from '../staging/syntheticStagingSeed.ts';
 import type { AppState } from '../types/domain';
 
 const TEST_CONFIG: SupabaseServerConfig = {
@@ -1755,6 +1761,544 @@ test('Stage F.1.6: Normalized PostgreSQL migration defines additive org-scoped t
   assert.ok(sql.includes('verify_normalized_parity'));
   assert.ok(sql.includes('cross_org_fk_violations'));
 });
+
+test('Stage F.2 (Part A & B/C): Baseline F2 migration checksum preserved and 202612200003 revokes public/anon/authenticated RPC execution', () => {
+  const f2Path = resolve(
+    process.cwd(),
+    'supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql'
+  );
+  const f2Sha = createHash('sha256').update(readFileSync(f2Path)).digest('hex');
+  assert.equal(
+    f2Sha,
+    'c973e11f27ff5420016b2306446c0c94d834f95361f83b2f1065bfebf18e0b02',
+    'Stage F2 baseline migration must remain byte-identical'
+  );
+
+  const f2SecPath = resolve(
+    process.cwd(),
+    'supabase/migrations/202612200003_stage_f2_security_and_audit_hardening.sql'
+  );
+  const sql = readFileSync(f2SecPath, 'utf8').toLowerCase();
+
+  assert.ok(sql.includes('drop function if exists public.verify_normalized_parity(text);'));
+  for (const fnSig of [
+    'public.verify_normalized_parity(text, uuid)',
+    'public.save_workspace_with_audit(text, bigint, jsonb, integer, text, uuid, jsonb)',
+    'public.save_workspace_snapshot_optimistic(text, bigint, jsonb, integer, text, uuid)',
+    'public.migrate_embedded_audit_events(text)',
+    'public.migrate_embedded_audit_events_v2(text, uuid)',
+    'public.backfill_workspace_to_normalized(text)',
+  ]) {
+    assert.ok(
+      sql.includes(`revoke all on function ${fnSig} from public, anon, authenticated`),
+      `Missing revoke for ${fnSig}`
+    );
+    assert.ok(
+      sql.includes(`grant execute on function ${fnSig} to service_role`),
+      `Missing service_role grant for ${fnSig}`
+    );
+  }
+  assert.ok(sql.includes('create table if not exists public.audit_migration_state'));
+  assert.ok(sql.includes('create table if not exists public.legacy_audit_event_mappings'));
+  assert.ok(sql.includes('revoke all on public.audit_migration_state from public, anon'));
+  assert.ok(sql.includes('revoke insert, update, delete on public.audit_migration_state from authenticated'));
+  assert.ok(sql.includes('revoke all on public.legacy_audit_event_mappings from public, anon'));
+  assert.ok(sql.includes('revoke insert, update, delete on public.legacy_audit_event_mappings from authenticated'));
+});
+
+test('Stage F.2 (Keys & Guardrails): Supports publishable/secret headers, rejects exposed client secrets, and enforces staging project-ref safety', () => {
+  const modernCfg = readSupabaseServerConfig({
+    APP_ENV: 'staging',
+    SUPABASE_URL: 'https://dwstaging123.supabase.co',
+    SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_demo_public_123456',
+    SUPABASE_SECRET_KEY: 'sb_secret_server_only_1234567890',
+    ALLOWED_STAGING_PROJECT_REF: 'dwstaging123',
+    PROHIBITED_PRODUCTION_PROJECT_REF: 'dwprod999',
+  });
+  assert.equal(modernCfg.configured, true);
+  assert.equal(modernCfg.keyConfiguration, 'publishable_secret');
+  assert.equal(modernCfg.appEnv, 'staging');
+  assert.equal(modernCfg.supabaseProjectRef, 'dwstaging123');
+  assert.equal(modernCfg.stagingGuardrailOk, true);
+
+  const nonJwtPriv = buildSupabasePrivilegedHeaders(modernCfg);
+  assert.equal(nonJwtPriv.apikey, 'sb_secret_server_only_1234567890');
+  assert.equal(nonJwtPriv.Authorization, undefined, 'Non-JWT sb_secret_* key must not send Authorization Bearer');
+
+  const pubHeaders = buildSupabasePublicHeaders(modernCfg);
+  assert.equal(pubHeaders.apikey, 'sb_publishable_demo_public_123456');
+  assert.equal(pubHeaders.Authorization, undefined);
+
+  const legacyCfg = readSupabaseServerConfig({
+    SUPABASE_URL: 'https://dwprod999.supabase.co',
+    SUPABASE_ANON_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiJ9.sig',
+    SUPABASE_SERVICE_ROLE_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig',
+  });
+  assert.equal(legacyCfg.keyConfiguration, 'legacy_jwt');
+  const jwtPriv = buildSupabasePrivilegedHeaders(legacyCfg);
+  assert.equal(
+    jwtPriv.Authorization,
+    'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.sig'
+  );
+
+  const badStartup = validateStartupEnvironment({
+    APP_ENV: 'staging',
+    SUPABASE_URL: 'https://dwprod999.supabase.co',
+    SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_demo_public_123456',
+    SUPABASE_SECRET_KEY: 'sb_secret_server_only_1234567890',
+    ALLOWED_STAGING_PROJECT_REF: 'dwstaging123',
+    PROHIBITED_PRODUCTION_PROJECT_REF: 'dwprod999',
+    VITE_SUPABASE_SECRET_KEY: 'sb_secret_leaked',
+  });
+  assert.ok(badStartup.errors.length >= 2);
+  assert.ok(badStartup.errors.some((e) => e.includes('PROHIBITED_PRODUCTION_PROJECT_REF')));
+  assert.ok(badStartup.errors.some((e) => e.includes('VITE_')));
+});
+
+test('Stage F.2 (Security Fix 1): POST /api/admin/workspaces/verify-normalized-parity enforces full role, cross-org, revoked, and spoofing matrix', async () => {
+  const backend = new InMemoryTestWorkspaceBackend();
+  const basePayload = {
+    organisation: { id: 'org-a', name: 'Airline A' },
+    surveys: [{ id: 'srv-1', name: 'Survey 1', status: 'In Progress' }],
+    passengerMeasurements: [
+      { id: 'px-1', surveyId: 'srv-1', passengerCategory: 'Male', measuredMassKg: 82.0 },
+    ],
+    baggageMeasurements: [
+      { id: 'bg-1', surveyId: 'srv-1', weightKg: 19.5 },
+    ],
+  };
+
+  const tokens: Record<string, { id: string; email: string; memberships: Array<{ organisationId: string; role: any; status: 'active' | 'revoked' }> }> = {
+    'tok-admin-a': {
+      id: '11111111-1111-4111-8111-111111111111',
+      email: 'admin-a@airline.test',
+      memberships: [{ organisationId: 'org-a', role: 'Administrator', status: 'active' }],
+    },
+    'tok-mgr-a': {
+      id: '22222222-2222-4222-8222-222222222222',
+      email: 'mgr-a@airline.test',
+      memberships: [{ organisationId: 'org-a', role: 'Survey Manager', status: 'active' }],
+    },
+    'tok-col-a': {
+      id: '33333333-3333-4333-8333-333333333333',
+      email: 'col-a@airline.test',
+      memberships: [{ organisationId: 'org-a', role: 'Data Collector', status: 'active' }],
+    },
+    'tok-ana-a': {
+      id: '44444444-4444-4444-8444-444444444444',
+      email: 'ana-a@airline.test',
+      memberships: [{ organisationId: 'org-a', role: 'Data Analyst', status: 'active' }],
+    },
+    'tok-rev-a': {
+      id: '55555555-5555-4555-8555-555555555555',
+      email: 'rev-a@airline.test',
+      memberships: [{ organisationId: 'org-a', role: 'Reviewer', status: 'active' }],
+    },
+    'tok-revoked-admin': {
+      id: '66666666-6666-4666-8666-666666666666',
+      email: 'revoked@airline.test',
+      memberships: [{ organisationId: 'org-a', role: 'Administrator', status: 'revoked' }],
+    },
+  };
+
+  for (const u of Object.values(tokens)) {
+    for (const m of u.memberships) {
+      backend.seedMembership({
+        userId: u.id,
+        organisationId: m.organisationId,
+        organisationName: m.organisationId,
+        role: m.role,
+        status: m.status,
+      });
+    }
+  }
+  backend.seedMembership({
+    userId: '77777777-7777-4777-8777-777777777777',
+    organisationId: 'org-b',
+    organisationName: 'org-b',
+    role: 'Administrator',
+    status: 'active',
+  });
+
+  await backend.saveSnapshotOptimistic({
+    organisationId: 'org-a',
+    expectedRevision: 0,
+    payload: basePayload,
+    schemaVersion: 2,
+    updatedBy: '11111111-1111-4111-8111-111111111111',
+  });
+  await backend.saveSnapshotOptimistic({
+    organisationId: 'org-b',
+    expectedRevision: 0,
+    payload: {
+      organisation: { id: 'org-b', name: 'Airline B' },
+      surveys: [{ id: 'srv-b1', name: 'Survey B1', status: 'In Progress' }],
+      passengerMeasurements: [],
+      baggageMeasurements: [],
+    },
+    schemaVersion: 2,
+    updatedBy: '77777777-7777-4777-8777-777777777777',
+  });
+
+  const { app } = createServerApp({
+    supabaseConfigOverride: {
+      ...TEST_CONFIG,
+      serviceRoleKeyConfigured: true,
+      serviceRoleKey: 'sb_secret_test',
+      appEnv: 'staging',
+      stagingGuardrailOk: true,
+    },
+    workspaceBackend: backend,
+    verifyTokenOverride: async (authHeader) => {
+      const tok = (authHeader || '').replace(/^Bearer\s+/i, '');
+      const u = tokens[tok];
+      if (!u) return { ok: false, status: 401, error: 'Unauthorized' };
+      return { ok: true, user: { id: u.id, email: u.email }, token: tok };
+    },
+  });
+
+  await withServer(app, async (base) => {
+    const callParity = (token: string | null, body: Record<string, unknown>) =>
+      fetch(`${base}/api/admin/workspaces/verify-normalized-parity`, {
+        method: 'POST',
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+
+    // Unauthenticated -> 401
+    const unauth = await callParity(null, { organisationId: 'org-a' });
+    assert.equal(unauth.status, 401);
+
+    // Admin A -> Org A -> 200 PASS
+    const adminA = await callParity('tok-admin-a', { organisationId: 'org-a' });
+    assert.equal(adminA.status, 200);
+    const adminAJson = (await adminA.json()) as { parityStatus: string; parityPassed: boolean };
+    assert.equal(adminAJson.parityStatus, 'PASS');
+    assert.equal(adminAJson.parityPassed, true);
+
+    // Admin A -> Org B -> 403
+    const crossOrg = await callParity('tok-admin-a', { organisationId: 'org-b' });
+    assert.equal(crossOrg.status, 403);
+
+    // Survey Manager A -> Org A -> 200 PASS
+    const mgrA = await callParity('tok-mgr-a', { organisationId: 'org-a' });
+    assert.equal(mgrA.status, 200);
+
+    // Collector, Analyst, Reviewer, Revoked -> 403
+    assert.equal((await callParity('tok-col-a', { organisationId: 'org-a' })).status, 403);
+    assert.equal((await callParity('tok-ana-a', { organisationId: 'org-a' })).status, 403);
+    assert.equal((await callParity('tok-rev-a', { organisationId: 'org-a' })).status, 403);
+    assert.equal((await callParity('tok-revoked-admin', { organisationId: 'org-a' })).status, 403);
+
+    // Spoofed requesterId / role in body -> 403
+    const spoofedReq = await callParity('tok-admin-a', {
+      organisationId: 'org-a',
+      requesterId: '22222222-2222-4222-8222-222222222222',
+    });
+    assert.equal(spoofedReq.status, 403);
+    const spoofedRole = await callParity('tok-col-a', {
+      organisationId: 'org-a',
+      role: 'Administrator',
+    });
+    assert.equal(spoofedRole.status, 403);
+  });
+});
+
+test('Stage F.2 (Security Fix 2): Blocks fabricated Survey Approved strings, validates role-gated status transition, and rolls back failed transactions', async () => {
+  const backend = new InMemoryTestWorkspaceBackend();
+  const adminId = '11111111-1111-4111-8111-111111111111';
+  const analystId = '44444444-4444-4444-8444-444444444444';
+  backend.seedMembership({
+    userId: adminId,
+    organisationId: 'org-sec',
+    organisationName: 'Security Air',
+    role: 'Administrator',
+    status: 'active',
+  });
+  backend.seedMembership({
+    userId: analystId,
+    organisationId: 'org-sec',
+    organisationName: 'Security Air',
+    role: 'Data Analyst',
+    status: 'active',
+  });
+
+  const initialPayload = {
+    organisation: { id: 'org-sec', name: 'Security Air' },
+    surveys: [{ id: 'srv-1', name: 'Winter Survey', status: 'Review Required' }],
+    passengerMeasurements: [{ id: 'px-1', surveyId: 'srv-1', measuredMassKg: 78.4 }],
+  };
+  await backend.saveSnapshotOptimistic({
+    organisationId: 'org-sec',
+    expectedRevision: 0,
+    payload: initialPayload,
+    schemaVersion: 2,
+    updatedBy: adminId,
+  });
+
+  const { app } = createServerApp({
+    supabaseConfigOverride: {
+      ...TEST_CONFIG,
+      serviceRoleKeyConfigured: true,
+      serviceRoleKey: 'sb_secret_test',
+      stagingGuardrailOk: true,
+    },
+    workspaceBackend: backend,
+    verifyTokenOverride: async (authHeader) => {
+      if (authHeader === 'Bearer tok-admin') {
+        return { ok: true, user: { id: adminId, email: 'admin@sec.test' }, token: 'tok-admin' };
+      }
+      if (authHeader === 'Bearer tok-analyst') {
+        return { ok: true, user: { id: analystId, email: 'analyst@sec.test' }, token: 'tok-analyst' };
+      }
+      return { ok: false, status: 401, error: 'Unauthorized' };
+    },
+  });
+
+  await withServer(app, async (base) => {
+    // 1. Direct fabrication of auditContext { action: 'Survey Approved' } without approval state transition -> 403
+    const fabRes = await fetch(`${base}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer tok-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        organisationId: 'org-sec',
+        expectedRevision: 1,
+        schemaVersion: 2,
+        payload: {
+          ...initialPayload,
+          passengerMeasurements: [{ id: 'px-1', surveyId: 'srv-1', measuredMassKg: 79.0 }],
+        },
+        auditContext: {
+          action: 'Survey Approved',
+          entityType: 'survey',
+          entityId: 'srv-1',
+          summary: 'Fabricated approval string',
+        },
+      }),
+    });
+    assert.equal(fabRes.status, 403);
+
+    // 2. Data Analyst cannot transition survey status to 'Approved' -> 403
+    const analystApproveRes = await fetch(`${base}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer tok-analyst', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        organisationId: 'org-sec',
+        expectedRevision: 1,
+        schemaVersion: 2,
+        payload: {
+          ...initialPayload,
+          surveys: [{ id: 'srv-1', name: 'Winter Survey', status: 'Approved' }],
+        },
+      }),
+    });
+    assert.equal(analystApproveRes.status, 403);
+
+    // 3. Direct diff derivation blocks non-approving role
+    assert.throws(() =>
+      deriveAuditEventsFromWorkspaceDiff({
+        organisationId: 'org-sec',
+        existingPayload: initialPayload,
+        nextPayload: {
+          ...initialPayload,
+          surveys: [{ id: 'srv-1', name: 'Winter Survey', status: 'Approved' }],
+        },
+        actorRole: 'Data Analyst',
+      })
+    );
+
+    // 4. Administrator transitioning status -> 'Approved' produces authoritative 'Survey Approved' event
+    const adminApproveRes = await fetch(`${base}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer tok-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        organisationId: 'org-sec',
+        expectedRevision: 1,
+        schemaVersion: 2,
+        payload: {
+          ...initialPayload,
+          surveys: [{ id: 'srv-1', name: 'Winter Survey', status: 'Approved' }],
+        },
+      }),
+    });
+    assert.equal(adminApproveRes.status, 200);
+    const auditAfterApprove = await backend.listAuditEvents('org-sec', { page: 1, pageSize: 20 });
+    assert.ok(auditAfterApprove.events.some((e) => e.action === 'Survey Approved' && e.actorRole === 'Administrator'));
+
+    // 5. Simulated DB audit failure rolls back snapshot completely (revision stays 2)
+    backend.setAuditFailureSimulation(true);
+    const failSave = await fetch(`${base}/api/workspace`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer tok-admin', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        organisationId: 'org-sec',
+        expectedRevision: 2,
+        schemaVersion: 2,
+        payload: {
+          ...initialPayload,
+          surveys: [{ id: 'srv-1', name: 'Should Rollback', status: 'Approved' }],
+        },
+      }),
+    });
+    assert.equal(failSave.status, 502);
+    const snapAfterFail = await backend.getSnapshot('org-sec');
+    assert.equal(snapAfterFail?.revision, 2);
+    assert.equal((snapAfterFail?.payload as { surveys: Array<{ name: string }> }).surveys[0].name, 'Winter Survey');
+  });
+});
+
+test('Stage F.2 (Part D — Scenarios A-C, F, H): Audit deduplication matches canonical records, flags ambiguous entries, prevents re-runs, and enforces org isolation', async () => {
+  const backend = new InMemoryTestWorkspaceBackend();
+  const adminId = '11111111-1111-4111-8111-111111111111';
+  backend.seedMembership({
+    userId: adminId,
+    organisationId: 'org-dedup',
+    organisationName: 'Dedup Air',
+    role: 'Administrator',
+    status: 'active',
+  });
+
+  const nowIso = new Date().toISOString();
+  const within1sIso = new Date(Date.now() + 500).toISOString();
+
+  await backend.saveWorkspaceWithAudit({
+    organisationId: 'org-dedup',
+    expectedRevision: 0,
+    payload: {
+      organisation: { id: 'org-dedup', name: 'Dedup Air' },
+      surveys: [{ id: 'srv-1', name: 'Survey One' }],
+      auditEvents: [
+        {
+          id: 'AUD-EXACT-1',
+          timestamp: nowIso,
+          actionType: 'Survey Created',
+          userName: 'Old Admin',
+          userRole: 'Administrator',
+          entityId: 'srv-1',
+          entityType: 'survey',
+          summary: 'Exact duplicate embedded event',
+        },
+        {
+          id: 'AUD-DET-CLIENT-1',
+          timestamp: within1sIso,
+          actionType: 'Survey Created',
+          userName: 'Old Admin',
+          userRole: 'Administrator',
+          entityId: 'srv-det',
+          entityType: 'survey',
+          summary: 'Deterministic timestamp match',
+        },
+        {
+          id: 'AUD-AMB-CLIENT-1',
+          timestamp: within1sIso,
+          actionType: 'Measurement Updated',
+          userName: 'Old Collector',
+          userRole: 'Data Collector',
+          entityId: 'px-amb',
+          entityType: 'passenger_measurement',
+          summary: 'Ambiguous timestamp client entry',
+        },
+        {
+          id: 'AUD-UNMATCHED-1',
+          timestamp: '2026-10-15T08:00:00Z',
+          actionType: 'Device Registered',
+          userName: 'Historical Staff',
+          userRole: 'Administrator',
+          entityId: 'DEV-OLD-1',
+          entityType: 'device',
+          summary: 'Unmatched historical device registration',
+        },
+      ],
+    },
+    schemaVersion: 2,
+    updatedBy: adminId,
+    actorRole: 'Administrator',
+    auditEvents: [
+      {
+        id: 'AUD-EXACT-1',
+        action: 'Survey Created',
+        entityType: 'survey',
+        entityId: 'srv-1',
+        summary: 'Canonical exact event',
+      },
+      {
+        id: 'AUD-CANON-DET-1',
+        action: 'Survey Created',
+        entityType: 'survey',
+        entityId: 'srv-det',
+        summary: 'Canonical deterministic event',
+      },
+      {
+        id: 'AUD-CANON-AMB-1',
+        action: 'Measurement Updated',
+        entityType: 'passenger_measurement',
+        entityId: 'px-amb',
+        summary: 'Ambiguous candidate 1',
+      },
+      {
+        id: 'AUD-CANON-AMB-2',
+        action: 'Measurement Updated',
+        entityType: 'passenger_measurement',
+        entityId: 'px-amb',
+        summary: 'Ambiguous candidate 2',
+      },
+    ],
+  });
+
+  // First migration run
+  const mig1 = await backend.migrateLegacyAuditEvents('org-dedup', adminId);
+  assert.equal(mig1.status, 'completed');
+  assert.equal(mig1.existingCanonicalMatches, 2, 'Exact ID + Deterministic key matched canonical rows without duplication');
+  assert.equal(mig1.migratedCount, 1, '1 unmatched legacy event imported');
+  assert.equal(mig1.unresolvedCount, 1, '1 ambiguous entry preserved for review instead of silent merge');
+
+  const mappings = backend.getLegacyAuditMappings('org-dedup');
+  assert.equal(mappings.find((m) => m.legacyEventId === 'AUD-EXACT-1')?.matchingStrategy, 'exact_id');
+  assert.equal(mappings.find((m) => m.legacyEventId === 'AUD-DET-CLIENT-1')?.matchingStrategy, 'deterministic_key');
+  assert.equal(mappings.find((m) => m.legacyEventId === 'AUD-AMB-CLIENT-1')?.matchingStrategy, 'legacy_unverified');
+  assert.equal(mappings.find((m) => m.legacyEventId === 'AUD-UNMATCHED-1')?.matchingStrategy, 'legacy_imported');
+
+  // Verify audit listing now reports hasUnmigratedLegacy === false & total === 6 (4 canonical + 2 imported/preserved)
+  const listAfter = await backend.listAuditEvents('org-dedup', { page: 1, pageSize: 50 });
+  assert.equal(listAfter.hasUnmigratedLegacy, false);
+  assert.equal(listAfter.auditMigrationState?.status, 'completed');
+  assert.equal(listAfter.total, 6);
+
+  // Second migration run -> idempotent 'already_completed' with 0 new insertions
+  const mig2 = await backend.migrateLegacyAuditEvents('org-dedup', adminId);
+  assert.equal(mig2.status, 'already_completed');
+  assert.equal(mig2.migratedCount, 0);
+});
+
+test('Stage F.2 (Synthetic Staging Seed): Two-airline dataset meets EASA scale (>=2,000 pax/bags, >=100 flights) with zero PII', () => {
+  const ds1 = buildTwoOrgSyntheticStagingDataset();
+  const ds2 = buildTwoOrgSyntheticStagingDataset();
+
+  assert.equal(ds1.organisations.length, 2);
+  assert.equal(ds1.organisations[0].id, 'org-northstar-staging');
+  assert.equal(ds1.organisations[1].id, 'org-bluewing-staging');
+  assert.ok(ds1.summary.northstarPaxCount >= 2000);
+  assert.ok(ds1.summary.northstarBaggageCount >= 2000);
+  assert.ok(ds1.summary.northstarFlightCount >= 100);
+  assert.ok(ds1.summary.northstarLegacyAuditCount >= 3);
+  assert.ok(ds1.summary.bluewingPaxCount >= 50);
+
+  // Deterministic output
+  assert.equal(
+    ds1.organisations[0].payload.passengerMeasurements[42].measuredMassKg,
+    ds2.organisations[0].payload.passengerMeasurements[42].measuredMassKg
+  );
+
+  // Zero sensitive PII patterns in serialized seed
+  const serialized = JSON.stringify(ds1).toLowerCase();
+  for (const forbidden of ['passport', 'ssn', 'credit_card', 'real_pnr']) {
+    assert.equal(serialized.includes(forbidden), false, `Forbidden PII term found: ${forbidden}`);
+  }
+});
+
 
 
 

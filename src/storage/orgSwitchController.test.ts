@@ -831,3 +831,80 @@ test('Stage F.1.1 (Integration): Real AppProvider isolates Org A, Empty Org B, R
   }
 });
 
+test('Stage F.2 (Scenarios D, E, I): Production mode prevents client auditEvents duplication while Demo mode still records local auditEvents', async () => {
+  const existingLegacyEvent: import('../types/domain').AuditEvent = {
+    id: 'AUD-LEGACY-1',
+    timestamp: '2026-10-01T09:00:00Z',
+    actionType: 'Survey Created',
+    userId: 'usr-old',
+    userName: 'Legacy User',
+    userRole: 'Administrator',
+    entityId: 'srv-a1',
+    summary: 'Historical event from snapshot',
+  };
+
+  const orgAState = buildPopulatedOrgState('org-a', 'Alpha Air', 2);
+  orgAState.auditEvents = [existingLegacyEvent];
+
+  const ctrl = new OrgSwitchController({
+    getMemberships: () => [
+      { organisationId: 'org-a', organisationName: 'Alpha Air', role: 'Administrator', status: 'active' },
+    ],
+    getCurrentUser: () => ({ id: 'u-1', email: 'admin@airline.test' }),
+    initialState: buildPopulatedOrgState('demo', 'Demo Local', 1),
+    loadWorkspace: async (orgId): Promise<OrgSwitchLoadResult> => ({
+      ok: true,
+      organisationId: orgId,
+      role: 'Administrator',
+      state: structuredClone(orgAState),
+      revision: 1,
+    }),
+    saveWorkspace: async (_orgId, _st, expectedRevision): Promise<OrgSwitchSaveResult> => ({
+      ok: true,
+      revision: expectedRevision + 1,
+    }),
+  });
+
+  // Scenario I: Demo mode still appends local client auditEvents cleanly
+  const demoEdit = ctrl.applyLocalEdit((prev) => ({
+    ...prev,
+    passengerMeasurements: [...prev.passengerMeasurements, makePax('srv-a1', 99)],
+    auditEvents: [
+      {
+        ...existingLegacyEvent,
+        id: 'AUD-DEMO-NEW',
+        summary: 'Added measurement in Demo mode',
+      },
+      ...prev.auditEvents,
+    ],
+  }));
+  assert.equal(demoEdit.ok, true);
+  assert.equal(ctrl.getSnapshot().state.auditEvents.some((e) => e.id === 'AUD-DEMO-NEW'), true);
+
+  // Scenarios D & E: In Production mode, mutations preserve pre-existing auditEvents length without appending client events
+  const loaded = await ctrl.switchToOrganisation('org-a', { unsavedStrategy: 'discard' });
+  assert.equal(loaded.ok, true);
+  assert.equal(ctrl.getSnapshot().storageMode, 'production');
+  assert.equal(ctrl.getSnapshot().state.auditEvents.length, 1);
+
+  const prodEdit = ctrl.applyLocalEdit((prev) => ({
+    ...prev,
+    passengerMeasurements: [...prev.passengerMeasurements, makePax('srv-a1', 100)],
+    auditEvents: [
+      {
+        ...existingLegacyEvent,
+        id: 'AUD-CLIENT-DUPLICATE',
+        summary: 'Should NOT be stored in production AppState.auditEvents',
+      },
+      ...prev.auditEvents,
+    ],
+  }));
+  assert.equal(prodEdit.ok, true);
+  assert.equal(ctrl.getSnapshot().state.passengerMeasurements.length, 3);
+  assert.equal(ctrl.getSnapshot().state.auditEvents.length, 1);
+  assert.equal(ctrl.getSnapshot().state.auditEvents[0].id, 'AUD-LEGACY-1');
+
+  ctrl.dispose();
+});
+
+
