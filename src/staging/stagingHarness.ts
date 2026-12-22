@@ -828,13 +828,25 @@ export async function computeDatabaseStateFingerprint(
   return { digestSha256, tableSummaries };
 }
 
-async function verifySeedAccountMembership(
+interface AuthenticatedSeedAccount {
+  cred: AccountCredential;
+  userId: string;
+}
+
+interface VerifiedSeedMembership {
+  cred: AccountCredential;
+  userId: string;
+  organisationId: string;
+  role: string;
+  status: string;
+}
+
+async function authenticateSeedAccount(
   config: SupabaseServerConfig,
   cred: AccountCredential,
   fetchImpl: typeof fetch
-): Promise<{ userId: string }> {
+): Promise<AuthenticatedSeedAccount> {
   if (!config.url) throw new Error('SUPABASE_URL is required.');
-  const expectedStatus = cred.spec.expectActive ? 'active' : 'revoked';
 
   const authRes = await fetchImpl(`${config.url}/auth/v1/token?grant_type=password`, {
     method: 'POST',
@@ -843,7 +855,7 @@ async function verifySeedAccountMembership(
   });
   if (!authRes.ok) {
     throw new Error(
-      `Failed authenticating staging account '${cred.spec.label}' (${cred.spec.key}) during seed (HTTP ${authRes.status}).`
+      `Failed authenticating staging account '${cred.spec.label}' (${cred.spec.key}) during seed preflight (HTTP ${authRes.status}).`
     );
   }
   const body = (await authRes.json()) as { user?: { id?: string } };
@@ -853,6 +865,17 @@ async function verifySeedAccountMembership(
       `Invalid UUID returned for staging account '${cred.spec.label}' (${cred.spec.key}).`
     );
   }
+  return { cred, userId };
+}
+
+async function verifyPreProvisionedSeedMembership(
+  config: SupabaseServerConfig,
+  account: AuthenticatedSeedAccount,
+  fetchImpl: typeof fetch
+): Promise<VerifiedSeedMembership> {
+  if (!config.url) throw new Error('SUPABASE_URL is required.');
+  const { cred, userId } = account;
+  const expectedStatus = cred.spec.expectActive ? 'active' : 'revoked';
 
   const privHeaders = buildSupabasePrivilegedHeaders(config);
   const checkRes = await fetchImpl(
@@ -898,13 +921,21 @@ async function verifySeedAccountMembership(
     }
   }
 
-  return { userId };
+  return {
+    cred,
+    userId,
+    organisationId: targetRow.organisation_id,
+    role: targetRow.role,
+    status: targetRow.status,
+  };
 }
 
 export async function runStagingSeed(deps: StagingHarnessDeps = {}): Promise<StagingSeedReport> {
   const env = deps.env ?? process.env;
   const fetchImpl = deps.fetchImpl ?? fetch;
   const logger = deps.logger ?? console;
+
+  // Phase A — Configuration validation (fail closed before any network or DB call)
   const validation = validateStagingConfig(env, 'seed');
 
   if (validation.status === 'BLOCKED') {
@@ -923,7 +954,86 @@ export async function runStagingSeed(deps: StagingHarnessDeps = {}): Promise<Sta
     `[STAGING SEED] Target project: ${config.supabaseProjectRef || '(unknown)'} | Key mode: ${config.keyConfiguration}`
   );
 
-  // 1. Upsert organisations with exact schema columns (`airline_codes`, NOT `iata_code`)
+  // Phase B — Authenticate all configured/required staging accounts (zero DB writes)
+  const authenticatedAccounts: AuthenticatedSeedAccount[] = [];
+  for (const spec of STAGING_ACCOUNT_SPECS) {
+    const cred = validation.accounts[spec.key];
+    if (!cred) continue;
+    try {
+      const authResult = await authenticateSeedAccount(config, cred, fetchImpl);
+      authenticatedAccounts.push(authResult);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error(`[STAGING SEED FAIL] ${msg}`);
+      return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+    }
+  }
+
+  // Phase C — Verify all pre-provisioned memberships strictly read-only (zero DB writes)
+  const verifiedMemberships: Partial<Record<StagingAccountKey, VerifiedSeedMembership>> = {};
+  for (const account of authenticatedAccounts) {
+    try {
+      const verified = await verifyPreProvisionedSeedMembership(config, account, fetchImpl);
+      verifiedMemberships[account.cred.spec.key] = verified;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      logger.error(`[STAGING SEED FAIL] ${msg}`);
+      return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+    }
+  }
+
+  // Phase D — Verify administrator identities & environment UUID bindings (zero DB writes)
+  const verifiedAdminA = verifiedMemberships.ADMIN_A;
+  const verifiedAdminB = verifiedMemberships.ADMIN_B;
+
+  if (
+    !verifiedAdminA ||
+    verifiedAdminA.organisationId !== NORTHSTAR_ORG_ID ||
+    verifiedAdminA.role !== 'Administrator' ||
+    verifiedAdminA.status !== 'active'
+  ) {
+    const msg = `Admin A must hold active 'Administrator' membership in ${NORTHSTAR_ORG_ID}.`;
+    logger.error(`[STAGING SEED FAIL] ${msg}`);
+    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+  }
+  if (
+    !verifiedAdminB ||
+    verifiedAdminB.organisationId !== BLUEWING_ORG_ID ||
+    verifiedAdminB.role !== 'Administrator' ||
+    verifiedAdminB.status !== 'active'
+  ) {
+    const msg = `Admin B must hold active 'Administrator' membership in ${BLUEWING_ORG_ID}.`;
+    logger.error(`[STAGING SEED FAIL] ${msg}`);
+    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+  }
+
+  const adminAUuid = verifiedAdminA.userId;
+  const adminBUuid = verifiedAdminB.userId;
+
+  if (
+    validation.seedAdminAUuid &&
+    adminAUuid.toLowerCase() !== validation.seedAdminAUuid.toLowerCase()
+  ) {
+    const msg = `STAGING_SEED_ADMIN_A_UUID (${validation.seedAdminAUuid}) disagrees with authenticated Admin A UUID (${adminAUuid}).`;
+    logger.error(`[STAGING SEED FAIL] ${msg}`);
+    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+  }
+  if (
+    validation.seedAdminBUuid &&
+    adminBUuid.toLowerCase() !== validation.seedAdminBUuid.toLowerCase()
+  ) {
+    const msg = `STAGING_SEED_ADMIN_B_UUID (${validation.seedAdminBUuid}) disagrees with authenticated Admin B UUID (${adminBUuid}).`;
+    logger.error(`[STAGING SEED FAIL] ${msg}`);
+    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+  }
+  if (adminAUuid.toLowerCase() === adminBUuid.toLowerCase()) {
+    const msg = 'Admin A and Admin B must resolve to distinct administrator UUIDs for two-organisation seeding.';
+    logger.error(`[STAGING SEED FAIL] ${msg}`);
+    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
+  }
+
+  // Phase E — Begin database mutations ONLY after Phases A–D pass
+  // E1. Upsert organisations with exact schema columns (`airline_codes`, NOT `iata_code`)
   for (const org of dataset.organisations) {
     const upsertOrgRes = await fetchImpl(`${baseUrl}/rest/v1/organisations?on_conflict=id`, {
       method: 'POST',
@@ -945,77 +1055,7 @@ export async function runStagingSeed(deps: StagingHarnessDeps = {}): Promise<Sta
     }
   }
 
-  // 2. Verify pre-provisioned memberships strictly (never auto-create/modify) & resolve Admin A / Admin B UUIDs
-  const resolvedAccountUuids: Partial<Record<StagingAccountKey, string>> = {};
-  for (const spec of STAGING_ACCOUNT_SPECS) {
-    const cred = validation.accounts[spec.key];
-    if (!cred) continue;
-    try {
-      const { userId } = await verifySeedAccountMembership(config, cred, fetchImpl);
-      resolvedAccountUuids[spec.key] = userId;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      logger.error(`[STAGING SEED FAIL] ${msg}`);
-      return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
-    }
-  }
-
-  const adminAUuid = resolvedAccountUuids.ADMIN_A || validation.seedAdminAUuid;
-  const adminBUuid = resolvedAccountUuids.ADMIN_B || validation.seedAdminBUuid;
-
-  if (
-    resolvedAccountUuids.ADMIN_A &&
-    validation.seedAdminAUuid &&
-    resolvedAccountUuids.ADMIN_A.toLowerCase() !== validation.seedAdminAUuid.toLowerCase()
-  ) {
-    const msg = `STAGING_SEED_ADMIN_A_UUID (${validation.seedAdminAUuid}) disagrees with authenticated Admin A UUID (${resolvedAccountUuids.ADMIN_A}).`;
-    logger.error(`[STAGING SEED FAIL] ${msg}`);
-    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
-  }
-  if (
-    resolvedAccountUuids.ADMIN_B &&
-    validation.seedAdminBUuid &&
-    resolvedAccountUuids.ADMIN_B.toLowerCase() !== validation.seedAdminBUuid.toLowerCase()
-  ) {
-    const msg = `STAGING_SEED_ADMIN_B_UUID (${validation.seedAdminBUuid}) disagrees with authenticated Admin B UUID (${resolvedAccountUuids.ADMIN_B}).`;
-    logger.error(`[STAGING SEED FAIL] ${msg}`);
-    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
-  }
-  if (!adminAUuid || !adminBUuid || adminAUuid.toLowerCase() === adminBUuid.toLowerCase()) {
-    const msg = 'Separate Admin A and Admin B UUIDs are required for two-organisation seeding.';
-    logger.error(`[STAGING SEED FAIL] ${msg}`);
-    return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
-  }
-
-  // Verify membership rows exist for seed admins (even when only UUID env vars were supplied)
-  for (const [orgId, actorUuid, label] of [
-    [NORTHSTAR_ORG_ID, adminAUuid, 'Admin A'],
-    [BLUEWING_ORG_ID, adminBUuid, 'Admin B'],
-  ] as const) {
-    const checkAdminRes = await fetchImpl(
-      `${baseUrl}/rest/v1/organisation_memberships?user_id=eq.${encodeURIComponent(
-        actorUuid
-      )}&organisation_id=eq.${encodeURIComponent(orgId)}&select=role,status`,
-      { method: 'GET', headers: privHeaders }
-    );
-    if (!checkAdminRes.ok) {
-      const msg = `Failed verifying seed membership for ${label} in ${orgId} (HTTP ${checkAdminRes.status}).`;
-      logger.error(`[STAGING SEED FAIL] ${msg}`);
-      return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
-    }
-    const adminRows = (await checkAdminRes.json()) as Array<{ role: string; status: string }>;
-    if (
-      !adminRows[0] ||
-      adminRows[0].status !== 'active' ||
-      adminRows[0].role !== 'Administrator'
-    ) {
-      const msg = `Seed actor ${label} (${actorUuid}) must hold active 'Administrator' membership in ${orgId}.`;
-      logger.error(`[STAGING SEED FAIL] ${msg}`);
-      return { status: 'FAIL', exitCode: 1, reasons: [msg], organisations: [] };
-    }
-  }
-
-  // 3. Idempotent snapshot write via save_workspace_with_audit + backfill + parity + count verification
+  // E2. Idempotent snapshot write via save_workspace_with_audit + backfill + parity + count verification
   const orgSummaries: SeedOrgSummary[] = [];
 
   for (const org of dataset.organisations) {

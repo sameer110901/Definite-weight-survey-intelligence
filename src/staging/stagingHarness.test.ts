@@ -177,6 +177,7 @@ function createMockSupabaseFetch(
     forceRpcNetworkError?: boolean;
     forceInvalidLoginOk?: boolean;
     forceFailAccountLoginKey?: StagingAccountKey;
+    forceAuthUserUuidByKey?: Partial<Record<StagingAccountKey, string>>;
     mutateAuditCountAfterStart?: boolean;
     forceResetDeleteFailTable?: string;
   } = {}
@@ -230,7 +231,10 @@ function createMockSupabaseFetch(
           access_token: `jwt-${entry}`,
           refresh_token: `ref-${entry}`,
           expires_in: 3600,
-          user: { id: USER_UUIDS[entry], email: payload.email },
+          user: {
+            id: overrides.forceAuthUserUuidByKey?.[entry] ?? USER_UUIDS[entry],
+            email: payload.email,
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       );
@@ -1399,5 +1403,209 @@ describe('Stage F.2.1 Staging Test Harness & Synthetic Seed Suite', () => {
     });
     assert.equal(failReset.status, 'FAIL');
     assert.equal(failReset.exitCode, 1);
+  });
+
+  it('Stage F.2.3: enforces complete Phases A-D preflight with zero database writes on any failure and preserves idempotent mutations in Phase E', async () => {
+    const baseEnv = makeCompleteStagingEnv(expressBaseUrl);
+    const noopLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+    const getDbWrites = (state: MockSupabaseState) =>
+      state.requests.filter((r) => r.url.includes('/rest/v1/') && r.method !== 'GET');
+
+    const assertZeroDbWritesOnPreflightFailure = async (opts: {
+      envOverride?: Record<string, string | undefined>;
+      mutateState?: (s: MockSupabaseState) => void;
+      fetchOverrides?: Parameters<typeof createMockSupabaseFetch>[1];
+      expectedStatus?: 'FAIL' | 'BLOCKED';
+      expectedExitCode?: number;
+      expectedReasonFragment: string;
+    }) => {
+      const s = createInitialMockSupabaseState();
+      if (opts.mutateState) opts.mutateState(s);
+      const effectiveEnv = opts.envOverride ?? baseEnv;
+      const logged: string[] = [];
+      const res = await runStagingSeed({
+        env: effectiveEnv,
+        fetchImpl: createMockSupabaseFetch(s, opts.fetchOverrides),
+        logger: {
+          log: (m) => logged.push(m),
+          warn: (m) => logged.push(m),
+          error: (m) => logged.push(m),
+        },
+      });
+      assert.equal(res.status, opts.expectedStatus ?? 'FAIL');
+      assert.equal(res.exitCode, opts.expectedExitCode ?? 1);
+      const dbWrites = getDbWrites(s);
+      assert.equal(
+        dbWrites.length,
+        0,
+        `Expected ZERO database writes on preflight failure, found: ${JSON.stringify(dbWrites)}`
+      );
+      assert.equal(s.organisations.length, 0);
+      assert.equal(s.snapshots.size, 0);
+      assert.equal(s.normalizedCounts.size, 0);
+      assert.equal(s.auditEvents.length, 0);
+
+      const combined = [...res.reasons, ...logged].join('\n');
+      assert.ok(
+        combined.includes(opts.expectedReasonFragment),
+        `Expected '${opts.expectedReasonFragment}' in: ${combined}`
+      );
+      for (const secret of [
+        baseEnv.STAGING_ADMIN_A_PASSWORD,
+        baseEnv.STAGING_ADMIN_B_PASSWORD,
+        baseEnv.STAGING_COLLECTOR_B_PASSWORD,
+        'jwt-ADMIN_A',
+        'jwt-ADMIN_B',
+      ]) {
+        assert.equal(combined.includes(secret), false);
+      }
+    };
+
+    // 1. Missing Admin A membership causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      mutateState: (s) => {
+        s.memberships = s.memberships.filter((m) => m.user_id !== USER_UUIDS.ADMIN_A);
+      },
+      expectedReasonFragment: 'Admin A (Northstar)',
+    });
+
+    // 2. Missing Admin B membership causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      mutateState: (s) => {
+        s.memberships = s.memberships.filter((m) => m.user_id !== USER_UUIDS.ADMIN_B);
+      },
+      expectedReasonFragment: 'Admin B (Bluewing)',
+    });
+
+    // 3. Incorrect account role causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      mutateState: (s) => {
+        s.memberships = s.memberships.map((m) =>
+          m.user_id === USER_UUIDS.ANALYST_A ? { ...m, role: 'Administrator' } : m
+        );
+      },
+      expectedReasonFragment: 'Data Analyst A (Northstar)',
+    });
+
+    // 4. Incorrect organisation membership causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      mutateState: (s) => {
+        s.memberships = s.memberships.map((m) =>
+          m.user_id === USER_UUIDS.COLLECTOR_A
+            ? { ...m, organisation_id: BLUEWING_ORG_ID }
+            : m
+        );
+      },
+      expectedReasonFragment: 'Data Collector A (Northstar)',
+    });
+
+    // 5. Cross-organisation membership conflict causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      mutateState: (s) => {
+        s.memberships.push({
+          user_id: USER_UUIDS.COLLECTOR_A,
+          organisation_id: BLUEWING_ORG_ID,
+          role: 'Data Collector',
+          status: 'active',
+        });
+      },
+      expectedReasonFragment: 'Cross-org membership conflict',
+    });
+
+    // 6a. Admin A and Admin B resolving to the exact same UUID causes failure with zero database writes
+    const envWithoutExplicitAdminUuids = { ...baseEnv };
+    delete envWithoutExplicitAdminUuids.STAGING_SEED_ADMIN_A_UUID;
+    delete envWithoutExplicitAdminUuids.STAGING_SEED_ADMIN_B_UUID;
+    await assertZeroDbWritesOnPreflightFailure({
+      envOverride: envWithoutExplicitAdminUuids,
+      mutateState: (s) => {
+        s.memberships.push({
+          user_id: USER_UUIDS.ADMIN_A,
+          organisation_id: BLUEWING_ORG_ID,
+          role: 'Administrator',
+          status: 'active',
+        });
+      },
+      fetchOverrides: {
+        forceAuthUserUuidByKey: { ADMIN_B: USER_UUIDS.ADMIN_A },
+      },
+      expectedReasonFragment: USER_UUIDS.ADMIN_A,
+    });
+
+    // 6b. STAGING_SEED_ADMIN_A_UUID === STAGING_SEED_ADMIN_B_UUID fails closed in Phase A with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      envOverride: {
+        ...baseEnv,
+        STAGING_SEED_ADMIN_A_UUID: USER_UUIDS.ADMIN_A,
+        STAGING_SEED_ADMIN_B_UUID: USER_UUIDS.ADMIN_A,
+      },
+      expectedStatus: 'BLOCKED',
+      expectedExitCode: 2,
+      expectedReasonFragment: 'distinct organisation administrators',
+    });
+
+    // 7. Environment administrator UUID mismatch causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      envOverride: {
+        ...baseEnv,
+        STAGING_SEED_ADMIN_A_UUID: '99999999-9999-4999-8999-999999999999',
+      },
+      expectedReasonFragment: 'STAGING_SEED_ADMIN_A_UUID',
+    });
+
+    // 8. Authentication failure causes failure with zero database writes
+    await assertZeroDbWritesOnPreflightFailure({
+      fetchOverrides: {
+        forceFailAccountLoginKey: 'COLLECTOR_B',
+      },
+      expectedReasonFragment: 'Failed authenticating staging account',
+    });
+
+    // 9 & 10. Successful preflight executes organisation upsert as the FIRST database mutation
+    //         and preserves idempotent re-seeding on repeat runs
+    const passState = createInitialMockSupabaseState();
+    const firstSeed = await runStagingSeed({
+      env: baseEnv,
+      fetchImpl: createMockSupabaseFetch(passState),
+      logger: noopLogger,
+    });
+    assert.equal(firstSeed.status, 'PASS');
+    assert.equal(firstSeed.exitCode, 0);
+    assert.equal(firstSeed.organisations[0].snapshotAction, 'inserted');
+    assert.equal(firstSeed.organisations[1].snapshotAction, 'inserted');
+
+    const firstDbWriteIndex = passState.requests.findIndex(
+      (r) => r.url.includes('/rest/v1/') && r.method !== 'GET'
+    );
+    assert.ok(firstDbWriteIndex > 0, 'Expected preflight auth/GET requests before first DB write');
+    const preflightRequests = passState.requests.slice(0, firstDbWriteIndex);
+    for (const req of preflightRequests) {
+      const isAuthPost = req.url.includes('/auth/v1/token') && req.method === 'POST';
+      const isMembershipGet =
+        req.url.includes('/rest/v1/organisation_memberships') && req.method === 'GET';
+      assert.ok(
+        isAuthPost || isMembershipGet,
+        `Unexpected request before first DB mutation: ${req.method} ${req.url}`
+      );
+    }
+    const firstMutation = passState.requests[firstDbWriteIndex];
+    assert.equal(firstMutation.method, 'POST');
+    assert.ok(
+      firstMutation.url.includes('/rest/v1/organisations'),
+      `Expected first DB mutation to be /rest/v1/organisations upsert, got ${firstMutation.method} ${firstMutation.url}`
+    );
+
+    // Repeat seed must remain strictly idempotent
+    const auditBeforeSecondSeed = passState.auditEvents.length;
+    const secondSeed = await runStagingSeed({
+      env: baseEnv,
+      fetchImpl: createMockSupabaseFetch(passState),
+      logger: noopLogger,
+    });
+    assert.equal(secondSeed.status, 'PASS');
+    assert.equal(secondSeed.organisations[0].snapshotAction, 'unchanged_skipped');
+    assert.equal(secondSeed.organisations[1].snapshotAction, 'unchanged_skipped');
+    assert.equal(passState.auditEvents.length, auditBeforeSecondSeed);
   });
 });
