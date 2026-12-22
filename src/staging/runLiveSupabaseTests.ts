@@ -16,9 +16,17 @@ function printBlockedUsage(mode: string) {
   console.error('  ALLOWED_STAGING_PROJECT_REF=<staging-ref>');
   console.error('  PROHIBITED_PRODUCTION_PROJECT_REF=<production-ref>');
   if (mode === 'seed') {
-    console.error('Required for --seed:');
-    console.error('  STAGING_SEED_ADMIN_A_UUID=<northstar-admin-uuid> (and/or STAGING_ADMIN_A_EMAIL / STAGING_ADMIN_A_PASSWORD)');
-    console.error('  STAGING_SEED_ADMIN_B_UUID=<bluewing-admin-uuid> (and/or STAGING_ADMIN_B_EMAIL / STAGING_ADMIN_B_PASSWORD)');
+    console.error('Required for --seed (pre-provisioned accounts + memberships):');
+    console.error('  STAGING_ADMIN_A_EMAIL / STAGING_ADMIN_A_PASSWORD');
+    console.error('  STAGING_MANAGER_A_EMAIL / STAGING_MANAGER_A_PASSWORD');
+    console.error('  STAGING_COLLECTOR_A_EMAIL / STAGING_COLLECTOR_A_PASSWORD');
+    console.error('  STAGING_ANALYST_A_EMAIL / STAGING_ANALYST_A_PASSWORD');
+    console.error('  STAGING_REVIEWER_A_EMAIL / STAGING_REVIEWER_A_PASSWORD');
+    console.error('  STAGING_ADMIN_B_EMAIL / STAGING_ADMIN_B_PASSWORD');
+    console.error('  STAGING_COLLECTOR_B_EMAIL / STAGING_COLLECTOR_B_PASSWORD');
+    console.error('Optional for --seed:');
+    console.error('  STAGING_REVOKED_USER_EMAIL / STAGING_REVOKED_USER_PASSWORD');
+    console.error('  STAGING_SEED_ADMIN_A_UUID / STAGING_SEED_ADMIN_B_UUID');
   } else if (mode === 'verify') {
     console.error('Required for --verify:');
     console.error('  STAGING_EXPRESS_BASE_URL=http://127.0.0.1:3000');

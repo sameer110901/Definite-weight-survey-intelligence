@@ -1,8 +1,8 @@
 # Database Security Testing & Baseline Verification Record
 
 **Application:** Definite Weight — Survey Intelligence Engine  
-**Stages:** Stage F.2 & Stage F.2.1 (Database Security Hardening, Audit Deduplication & Staging Harness Repair)  
-**Date Recorded:** 2026-12-21  
+**Stages:** Stage F.2, F.2.1 & F.2.2 (Database Security Hardening, Audit Deduplication & Staging Harness Accuracy)  
+**Date Recorded:** 2026-12-22  
 
 ---
 
@@ -11,12 +11,13 @@
 ### 1.1 Baseline Backup & Automated Suite
 - **Recoverable Baseline Backup:** `.aistudio/backups/stage_f2_0_baseline.tar.gz`
 - **Original Pre-F.2 Baseline Suite:** `106 / 106` passing (`0` failed)
-- **Stage F.2.1 Automated Suite (`bun run test`):** `121 / 121` passing (`0` failed) across 6 suites (`engine`, `regulatory`, `station`, `evidencePackage`, `stationGateway`, `supabaseWorkspace`, `localMigration`, `orgSwitchController`, `stagingHarness`)
+- **Stage F.2.1 Baseline Suite:** `121 / 121` passing (`0` failed)
+- **Stage F.2.2 Automated Suite (`bun run test`):** `124 / 124` passing (`0` failed) across all test suites (`engine`, `regulatory`, `station`, `evidencePackage`, `stationGateway`, `supabaseWorkspace`, `localMigration`, `orgSwitchController`, `stagingHarness`)
 - **TypeScript Lint (`bun run lint`):** `0` errors
 - **Production Build (`bun run build`):** Passed (`vite build` + `esbuild server.ts`)
 
 ### 1.2 Immutable SQL Migration Checksums (SHA-256 — Verified Unmodified)
-All six existing migrations remain untouched byte-for-byte across Stage F.2.1.
+All six existing migrations remain untouched byte-for-byte across Stage F.2.1 and Stage F.2.2.
 
 | Migration File | Status | SHA-256 Checksum |
 |---|---|---|
@@ -36,7 +37,7 @@ All six existing migrations remain untouched byte-for-byte across Stage F.2.1.
 
 ---
 
-## 2. Stage F.2.1 Staging Harness & Security Verification Matrix
+## 2. Stage F.2.1 / F.2.2 Staging Harness & Security Verification Matrix
 
 > **Honest Status Boundary:** Local unit tests, simulated Supabase PostgREST/Auth tests, and real Express `HttpOnly` cookie session tests in `src/staging/stagingHarness.test.ts` pass (`PASS`). Live remote Supabase staging verification (`npm run staging:seed`, `npm run staging:verify`, `npm run staging:reset`) remains **BLOCKED** in this workspace because live staging credentials (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `ALLOWED_STAGING_PROJECT_REF`, and the 7 staging test accounts) are not configured.
 
@@ -44,8 +45,8 @@ All six existing migrations remain untouched byte-for-byte across Stage F.2.1.
 
 | Test Case | Expected Result | Automated Harness (`stagingHarness.test.ts`) | Live Supabase Staging (`npm run staging:verify`) |
 |---|---|---|---|
-| Direct PostgREST RPC `verify_normalized_parity(p_organisation_id, p_requester_id)` (`anon` + all 7 role JWTs) | HTTP `401`/`403` permission denial (`PGRST202`/`400`/`404`/`500`/`200` strictly treated as `FAIL`) | `PASS` | `BLOCKED` (staging credentials required) |
-| Direct PostgREST RPC 7-arg `save_workspace_with_audit(...)` (`anon` + all 7 role JWTs) | HTTP `401`/`403` permission denial (`PGRST202`/`400`/`404`/`500`/`200` strictly treated as `FAIL`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Direct PostgREST RPC `verify_normalized_parity(p_organisation_id, p_requester_id)` (`anon` + all 7 role JWTs) | HTTP `401`/`403` with **verified PostgreSQL SQLSTATE `42501` insufficient-privilege denial** (`PGRST301`/invalid-JWT `401`, generic `401`/`403`, `PGRST202`, `400`, `404`, `500`, `200`, and network errors strictly treated as `FAIL`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Direct PostgREST RPC 7-arg `save_workspace_with_audit(...)` (`anon` + all 7 role JWTs) | HTTP `401`/`403` with **verified PostgreSQL SQLSTATE `42501` insufficient-privilege denial** (`PGRST301`/invalid-JWT `401`, generic `401`/`403`, `PGRST202`, `400`, `404`, `500`, `200`, and network errors strictly treated as `FAIL`) | `PASS` | `BLOCKED` (staging credentials required) |
 | Admin A → Organisation A (`POST /api/admin/workspaces/verify-normalized-parity` via HttpOnly cookie) | `200 OK` (`organisationId = org-northstar-staging`, `parityPassed = true`) | `PASS` | `BLOCKED` (staging credentials required) |
 | Admin A → Organisation B (`POST /api/admin/workspaces/verify-normalized-parity`) | `403 Forbidden` (Cross-org denied) | `PASS` | `BLOCKED` (staging credentials required) |
 | Admin B → Organisation B (`POST /api/admin/workspaces/verify-normalized-parity`) | `200 OK` (`organisationId = org-bluewing-staging`, `parityPassed = true`) | `PASS` | `BLOCKED` (staging credentials required) |
@@ -63,8 +64,8 @@ All six existing migrations remain untouched byte-for-byte across Stage F.2.1.
 
 | Check | Expected Behaviour | Automated Harness (`stagingHarness.test.ts`) | Live Supabase Staging |
 |---|---|---|---|
-| `npm run staging:seed` org schema & actors | Sends `airline_codes`/`regulatory_framework`/`status` (no `iata_code`), uses separate `Admin A` & `Admin B` UUIDs, saves via 7-arg `save_workspace_with_audit`, fails fast on errors | `PASS` | `BLOCKED` (staging credentials required) |
+| `npm run staging:seed` membership & schema integrity | Verifies pre-provisioned `organisation_memberships` for all required test accounts (never auto-creates/updates memberships; fails fast before snapshot/backfill on missing or wrong org/role/status), sends `airline_codes`/`regulatory_framework`/`status` (no `iata_code`), uses separate `Admin A` & `Admin B` UUIDs, saves via 7-arg `save_workspace_with_audit` | `PASS` | `BLOCKED` (staging credentials required) |
 | Repeated `npm run staging:seed` idempotency | Skips snapshot write when checksum matches; zero duplicate audit events | `PASS` | `BLOCKED` (staging credentials required) |
 | `npm run staging:verify` strict read-only guarantee | Zero DB mutations; before & after SHA-256 DB fingerprints match | `PASS` | `BLOCKED` (staging credentials required) |
-| `npm run staging:reset -- --confirm-staging-reset` | Refuses non-staging / unconfirmed runs; deletes scoped strictly to staging orgs on mutable tables; preserves schema, memberships & `audit_events` | `PASS` | `BLOCKED` (staging credentials required) |
+| `npm run staging:reset -- --confirm-staging-reset` | Refuses non-staging / unconfirmed runs; deletes scoped strictly to staging orgs across approved mutable tables only; **preserves schema, applied migrations, `migration_history`, `organisations`, `organisation_memberships`, and `audit_events`** | `PASS` | `BLOCKED` (staging credentials required) |
 | Authoritative legacy audit deduplication | Production edits freeze embedded `auditEvents`; `migrate_embedded_audit_events_v2` deduplicates deterministic matches | `PASS` | `BLOCKED` (staging credentials required) |

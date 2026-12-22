@@ -121,6 +121,12 @@ interface MockSupabaseState {
     id: string;
     organisation_id: string;
   }>;
+  migrationHistory: Array<{
+    id: string;
+    organisation_id: string;
+    checksum_sha256: string;
+    status: string;
+  }>;
   requests: Array<{ method: string; url: string; body?: string }>;
 }
 
@@ -140,6 +146,20 @@ function createInitialMockSupabaseState(): MockSupabaseState {
     snapshots: new Map(),
     normalizedCounts: new Map(),
     auditEvents: [],
+    migrationHistory: [
+      {
+        id: 'MIG-NS-001',
+        organisation_id: NORTHSTAR_ORG_ID,
+        checksum_sha256: 'a'.repeat(64),
+        status: 'completed',
+      },
+      {
+        id: 'MIG-BW-001',
+        organisation_id: BLUEWING_ORG_ID,
+        checksum_sha256: 'b'.repeat(64),
+        status: 'completed',
+      },
+    ],
     requests: [],
   };
 }
@@ -154,9 +174,11 @@ function createMockSupabaseFetch(
     forceVerifyParityRpcBody?: string;
     forceVerifySaveRpcStatus?: number;
     forceVerifySaveRpcBody?: string;
+    forceRpcNetworkError?: boolean;
     forceInvalidLoginOk?: boolean;
     forceFailAccountLoginKey?: StagingAccountKey;
     mutateAuditCountAfterStart?: boolean;
+    forceResetDeleteFailTable?: string;
   } = {}
 ): typeof fetch {
   let fingerprintQueries = 0;
@@ -224,6 +246,9 @@ function createMockSupabaseFetch(
     // Direct RPC endpoints
     if (path === '/rest/v1/rpc/verify_normalized_parity') {
       if (!isPrivileged) {
+        if (overrides.forceRpcNetworkError) {
+          throw new TypeError('Simulated network connection reset on verify_normalized_parity');
+        }
         const status = overrides.forceVerifyParityRpcStatus ?? (bearerEntry ? 403 : 401);
         const body =
           overrides.forceVerifyParityRpcBody ??
@@ -239,6 +264,9 @@ function createMockSupabaseFetch(
 
     if (path === '/rest/v1/rpc/save_workspace_with_audit') {
       if (!isPrivileged) {
+        if (overrides.forceRpcNetworkError) {
+          throw new TypeError('Simulated network connection reset on save_workspace_with_audit');
+        }
         const status = overrides.forceVerifySaveRpcStatus ?? (bearerEntry ? 403 : 401);
         const body =
           overrides.forceVerifySaveRpcBody ??
@@ -341,6 +369,9 @@ function createMockSupabaseFetch(
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
+      }
+      if (method === 'POST' || method === 'PATCH' || method === 'PUT') {
+        throw new Error(`Staging harness must NEVER create or modify organisation_memberships via ${method}!`);
       }
       if (method === 'DELETE') {
         return new Response('Refusing delete on organisation_memberships', { status: 403 });
@@ -446,9 +477,9 @@ function createMockSupabaseFetch(
       '/rest/v1/sampling_plans': 'samplingPlans',
     };
 
-    if (path in normalizedTableKeyMap) {
+    if (method === 'GET' && path in normalizedTableKeyMap) {
       const countKey = normalizedTableKeyMap[path];
-      if (!isPrivileged && bearerEntry && method === 'GET') {
+      if (!isPrivileged && bearerEntry) {
         const orgFilter = parsed.searchParams.get('organisation_id') || '';
         const targetOrg = orgFilter.startsWith('eq.') ? orgFilter.slice(3) : '';
         const allowed = state.memberships.some(
@@ -478,6 +509,18 @@ function createMockSupabaseFetch(
       });
     }
 
+    if (path === '/rest/v1/migration_history') {
+      if (method === 'DELETE') {
+        throw new Error('Staging reset must NEVER delete from migration_history!');
+      }
+      if (method === 'GET') {
+        return new Response(JSON.stringify(state.migrationHistory), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
     if (
       method === 'DELETE' &&
       [
@@ -490,9 +533,15 @@ function createMockSupabaseFetch(
         '/rest/v1/devices',
         '/rest/v1/surveys',
         '/rest/v1/station_telemetry_events',
-        '/rest/v1/migration_history',
       ].includes(path)
     ) {
+      const tableName = path.replace('/rest/v1/', '');
+      if (overrides.forceResetDeleteFailTable === tableName) {
+        return new Response(JSON.stringify({ message: `Simulated delete failure on ${tableName}` }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       return new Response(null, { status: 204, headers: { 'Content-Range': '0-0/0' } });
     }
 
@@ -1030,6 +1079,7 @@ describe('Stage F.2.1 Staging Test Harness & Synthetic Seed Suite', () => {
       assert.equal(d.url.includes('/audit_events'), false);
       assert.equal(d.url.includes('/organisations'), false);
       assert.equal(d.url.includes('/organisation_memberships'), false);
+      assert.equal(d.url.includes('/migration_history'), false);
     }
 
     // Check payload checksum helper remains deterministic
@@ -1038,5 +1088,316 @@ describe('Stage F.2.1 Staging Test Harness & Synthetic Seed Suite', () => {
       computePayloadChecksumSha256(dataset.organisations[0].payload).length,
       64
     );
+  });
+
+  it('Stage F.2.2 Correction A: requires SQLSTATE 42501 with insufficient-privilege denial and rejects unrelated 403, invalid-auth 401, generic 401, and network errors', async () => {
+    // 1. Verified 403 with SQLSTATE 42501 and insufficient-privilege phrasing -> PASS
+    assert.equal(
+      classifyDirectRpcSecurityResponse(
+        403,
+        '{"code":"42501","details":null,"hint":null,"message":"permission denied for function verify_normalized_parity"}'
+      ).status,
+      'PASS'
+    );
+    assert.equal(
+      classifyDirectRpcSecurityResponse(
+        403,
+        '{"code":"42501","message":"insufficient_privilege: Direct client execution of workspace commit RPC is prohibited."}'
+      ).status,
+      'PASS'
+    );
+
+    // 2. HTTP 403 with unrelated errors or missing 42501 -> FAIL
+    assert.equal(
+      classifyDirectRpcSecurityResponse(403, '{"code":"42P01","message":"relation does not exist"}').status,
+      'FAIL'
+    );
+    assert.equal(
+      classifyDirectRpcSecurityResponse(403, '{"message":"Forbidden by reverse proxy"}').status,
+      'FAIL'
+    );
+    assert.equal(classifyDirectRpcSecurityResponse(403, '').status, 'FAIL');
+    assert.equal(
+      classifyDirectRpcSecurityResponse(
+        403,
+        '{"code":"42501","message":"new row violates row-level security policy"}'
+      ).status,
+      'FAIL'
+    );
+
+    // 3. HTTP 401 caused by invalid authentication / JWT errors -> FAIL (never PASS)
+    assert.equal(
+      classifyDirectRpcSecurityResponse(
+        401,
+        '{"code":"PGRST301","message":"JWSError JWSInvalidSignature"}'
+      ).status,
+      'FAIL'
+    );
+    assert.equal(
+      classifyDirectRpcSecurityResponse(401, '{"message":"Invalid JWT"}').status,
+      'FAIL'
+    );
+    assert.equal(
+      classifyDirectRpcSecurityResponse(401, '{"message":"JWT expired"}').status,
+      'FAIL'
+    );
+    assert.equal(
+      classifyDirectRpcSecurityResponse(401, '{"message":"No API key found in request"}').status,
+      'FAIL'
+    );
+
+    // 4. HTTP 401 without a verified SQLSTATE 42501 permission error -> FAIL (never PASS)
+    assert.equal(
+      classifyDirectRpcSecurityResponse(401, '{"message":"Unauthorized"}').status,
+      'FAIL'
+    );
+    assert.equal(classifyDirectRpcSecurityResponse(401, '').status, 'FAIL');
+    assert.equal(
+      classifyDirectRpcSecurityResponse(401, '{"message":"permission denied"}').status,
+      'FAIL'
+    );
+
+    // 5. Invalid RPC probes in runStagingVerify (unrelated 403, invalid-JWT 401, network failure) MUST FAIL
+    const env = makeCompleteStagingEnv(expressBaseUrl);
+
+    const stateUnrelated403 = createInitialMockSupabaseState();
+    const fetchUnrelated403 = createMockSupabaseFetch(stateUnrelated403, {
+      forceVerifyParityRpcStatus: 403,
+      forceVerifyParityRpcBody: '{"message":"Forbidden by gateway"}',
+    });
+    await runStagingSeed({
+      env,
+      fetchImpl: fetchUnrelated403,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const report403 = await runStagingVerify({
+      env,
+      fetchImpl: fetchUnrelated403,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    assert.equal(report403.status, 'FAIL');
+    assert.equal(report403.checks.find((c) => c.id === 'rpc-parity-admin_a')?.status, 'FAIL');
+
+    const stateJwt401 = createInitialMockSupabaseState();
+    const fetchJwt401 = createMockSupabaseFetch(stateJwt401, {
+      forceVerifySaveRpcStatus: 401,
+      forceVerifySaveRpcBody: '{"code":"PGRST301","message":"Invalid JWT"}',
+    });
+    await runStagingSeed({
+      env,
+      fetchImpl: fetchJwt401,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const reportJwt401 = await runStagingVerify({
+      env,
+      fetchImpl: fetchJwt401,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    assert.equal(reportJwt401.status, 'FAIL');
+    assert.equal(reportJwt401.checks.find((c) => c.id === 'rpc-save-anon')?.status, 'FAIL');
+
+    const stateNetErr = createInitialMockSupabaseState();
+    const fetchNetErr = createMockSupabaseFetch(stateNetErr, {
+      forceRpcNetworkError: true,
+    });
+    await runStagingSeed({
+      env,
+      fetchImpl: fetchNetErr,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const reportNetErr = await runStagingVerify({
+      env,
+      fetchImpl: fetchNetErr,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    assert.equal(reportNetErr.status, 'FAIL');
+    assert.equal(reportNetErr.checks.find((c) => c.id === 'rpc-parity-anon')?.status, 'FAIL');
+    assert.equal(reportNetErr.checks.find((c) => c.id === 'rpc-save-anon')?.status, 'FAIL');
+  });
+
+  it('Stage F.2.2 Correction B: verifies pre-provisioned memberships without ever creating/updating them and fails fast on missing/wrong memberships', async () => {
+    const env = makeCompleteStagingEnv(expressBaseUrl);
+    const noopLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+    // 1. Complete pre-provisioned memberships succeed with ZERO mutating membership calls
+    const validState = createInitialMockSupabaseState();
+    const validRes = await runStagingSeed({
+      env,
+      fetchImpl: createMockSupabaseFetch(validState),
+      logger: noopLogger,
+    });
+    assert.equal(validRes.status, 'PASS');
+    const membershipWrites = validState.requests.filter(
+      (r) =>
+        r.url.includes('/rest/v1/organisation_memberships') &&
+        r.method !== 'GET'
+    );
+    assert.equal(membershipWrites.length, 0);
+
+    // Helper verifying failure prevents snapshot save & normalized backfill and leaks no secrets
+    const assertMembershipFailure = async (
+      mutate: (s: MockSupabaseState) => void,
+      expectedFragments: string[]
+    ) => {
+      const s = createInitialMockSupabaseState();
+      mutate(s);
+      const logged: string[] = [];
+      const res = await runStagingSeed({
+        env,
+        fetchImpl: createMockSupabaseFetch(s),
+        logger: {
+          log: (m) => logged.push(m),
+          warn: (m) => logged.push(m),
+          error: (m) => logged.push(m),
+        },
+      });
+      assert.equal(res.status, 'FAIL');
+      assert.equal(res.exitCode, 1);
+      const combined = [...res.reasons, ...logged].join('\n');
+      for (const frag of expectedFragments) {
+        assert.ok(
+          combined.includes(frag),
+          `Expected failure output to include '${frag}', got: ${combined}`
+        );
+      }
+      // Must stop before saving snapshots or backfilling normalized tables
+      assert.equal(
+        s.requests.some((r) => r.url.includes('/rest/v1/rpc/save_workspace_with_audit')),
+        false
+      );
+      assert.equal(
+        s.requests.some((r) => r.url.includes('/rest/v1/rpc/backfill_workspace_to_normalized')),
+        false
+      );
+      // Must never write memberships or leak passwords / tokens
+      assert.equal(
+        s.requests.some(
+          (r) => r.url.includes('/rest/v1/organisation_memberships') && r.method !== 'GET'
+        ),
+        false
+      );
+      for (const secret of [
+        env.STAGING_ADMIN_A_PASSWORD,
+        env.STAGING_COLLECTOR_A_PASSWORD,
+        env.STAGING_REVOKED_USER_PASSWORD,
+        'jwt-ADMIN_A',
+      ]) {
+        assert.equal(combined.includes(secret), false, 'Secret leaked into seed failure output');
+      }
+    };
+
+    // 2. Missing Admin A membership fails
+    await assertMembershipFailure(
+      (s) => {
+        s.memberships = s.memberships.filter((m) => m.user_id !== USER_UUIDS.ADMIN_A);
+      },
+      ['Admin A (Northstar)', NORTHSTAR_ORG_ID, 'Administrator', 'active']
+    );
+
+    // 3. Missing Admin B membership fails
+    await assertMembershipFailure(
+      (s) => {
+        s.memberships = s.memberships.filter((m) => m.user_id !== USER_UUIDS.ADMIN_B);
+      },
+      ['Admin B (Bluewing)', BLUEWING_ORG_ID, 'Administrator', 'active']
+    );
+
+    // 4. Wrong organisation for Collector A fails
+    await assertMembershipFailure(
+      (s) => {
+        s.memberships = s.memberships.map((m) =>
+          m.user_id === USER_UUIDS.COLLECTOR_A
+            ? { ...m, organisation_id: BLUEWING_ORG_ID }
+            : m
+        );
+      },
+      ['Data Collector A (Northstar)', NORTHSTAR_ORG_ID, 'Data Collector', 'active']
+    );
+
+    // 5. Wrong role for Analyst A fails
+    await assertMembershipFailure(
+      (s) => {
+        s.memberships = s.memberships.map((m) =>
+          m.user_id === USER_UUIDS.ANALYST_A ? { ...m, role: 'Administrator' } : m
+        );
+      },
+      ['Data Analyst A (Northstar)', 'Data Analyst', 'Administrator']
+    );
+
+    // 6. Revoked user configured as active fails
+    await assertMembershipFailure(
+      (s) => {
+        s.memberships = s.memberships.map((m) =>
+          m.user_id === USER_UUIDS.REVOKED_USER ? { ...m, status: 'active' } : m
+        );
+      },
+      ['Revoked Membership User (Optional)', 'revoked', 'active']
+    );
+  });
+
+  it('Stage F.2.2 Correction C: preserves migration_history, organisations, memberships, and audit_events while resetting only approved mutable tables', async () => {
+    const env = makeCompleteStagingEnv(expressBaseUrl);
+    const state = createInitialMockSupabaseState();
+    state.organisations.push({
+      id: NORTHSTAR_ORG_ID,
+      name: 'Northstar Airways — STAGING',
+      airline_codes: ['NS'],
+      regulatory_framework: 'EASA CAT.POL.MAB.100(e)',
+      status: 'active',
+    });
+    state.auditEvents.push({ id: 'AUD-PRESERVE-001', organisation_id: NORTHSTAR_ORG_ID });
+    const initialHistoryCount = state.migrationHistory.length;
+    const initialOrgCount = state.organisations.length;
+    const initialMembershipCount = state.memberships.length;
+    const initialAuditCount = state.auditEvents.length;
+
+    const resetRes = await runStagingReset(['--reset', '--confirm-staging-reset'], {
+      env,
+      fetchImpl: createMockSupabaseFetch(state),
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+
+    assert.equal(resetRes.status, 'PASS');
+    assert.equal(resetRes.exitCode, 0);
+    assert.equal(
+      resetRes.clearedTables.some((t) => t.table === 'migration_history'),
+      false
+    );
+    assert.deepEqual(
+      resetRes.clearedTables.map((t) => t.table),
+      [
+        'legacy_audit_event_mappings',
+        'audit_migration_state',
+        'reports',
+        'quality_issues',
+        'baggage_measurements',
+        'passenger_measurements',
+        'sampling_plans',
+        'calibration_records',
+        'devices',
+        'surveys',
+        'workspace_snapshots',
+        'station_telemetry_events',
+      ]
+    );
+    assert.ok(
+      resetRes.preservedNotice.some((n) => n.includes('migration_history'))
+    );
+    assert.equal(state.migrationHistory.length, initialHistoryCount);
+    assert.equal(state.organisations.length, initialOrgCount);
+    assert.equal(state.memberships.length, initialMembershipCount);
+    assert.equal(state.auditEvents.length, initialAuditCount);
+
+    // Deletion failure must report FAIL (exit code 1)
+    const failState = createInitialMockSupabaseState();
+    const failReset = await runStagingReset(['--reset', '--confirm-staging-reset'], {
+      env,
+      fetchImpl: createMockSupabaseFetch(failState, {
+        forceResetDeleteFailTable: 'surveys',
+      }),
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    assert.equal(failReset.status, 'FAIL');
+    assert.equal(failReset.exitCode, 1);
   });
 });

@@ -1,6 +1,6 @@
 # Definite Weight — Supabase Staging Environment Setup Guide
 
-This guide documents how to provision, configure, migrate, seed, verify, and safely reset an isolated **Supabase EU Staging** environment for two-organisation Stage F.2 / F.2.1 testing without affecting production.
+This guide documents how to provision, configure, migrate, seed, verify, and safely reset an isolated **Supabase EU Staging** environment for two-organisation Stage F.2 / F.2.1 / F.2.2 testing without affecting production.
 
 ---
 
@@ -90,9 +90,15 @@ Expected result:
 
 ---
 
-## 4. Create Staging Test Users & Organisation Memberships
+## 4. Create Staging Test Users & Pre-Provision Organisation Memberships
 
-Create synthetic, non-PII Supabase Auth users via **Supabase Dashboard → Authentication → Users** or Admin Auth API (`/auth/v1/admin/users`). Confirm each email (`email_confirm: true`), then set credentials in your staging `.env` (see `.env.example`):
+An authorised staging administrator must create the synthetic, non-PII Supabase Auth users via **Supabase Dashboard → Authentication → Users** or Admin Auth API (`/auth/v1/admin/users`), confirm each email (`email_confirm: true`), **and** pre-provision the staging organisations (`org-northstar-staging`, `org-bluewing-staging`) and `public.organisation_memberships` rows before running `npm run staging:seed`.
+
+> **CRITICAL:** `npm run staging:seed` **verifies** existing memberships and **never creates or modifies** `public.organisation_memberships`. If any required account is missing a membership or has an unexpected organisation, role, or status, `staging:seed` stops immediately and fails.
+>
+> **WARNING:** **Never** provision synthetic test accounts, test credentials, or staging `organisation_memberships` rows in a production Supabase project.
+
+Set account credentials in your staging `.env` (see `.env.example`):
 
 | Account Key | Env Prefix | Organisation | Role | Status |
 |---|---|---|---|---|
@@ -121,14 +127,14 @@ STAGING_SEED_ADMIN_B_UUID=<uuid-of-admin-b>
 All three staging commands are strictly separated:
 
 ### 5.1 Seed Staging Dataset (Mutating, Idempotent)
-Creates/upserts both staging organisations (`airline_codes`, `regulatory_framework`, `status`), ensures memberships for configured test users, saves snapshots atomically via 7-arg `save_workspace_with_audit` (skipping writes when checksum matches), executes `backfill_workspace_to_normalized` and `verify_normalized_parity`, and verifies stored DB row counts (`Northstar`: 3 surveys, 2,050 pax, 2,040 bags, 104 flights + complete manifest evidence, 3 devices, 3 calibrations; `Bluewing`: 1 survey, 80 pax).
+Upserts both staging organisations (`airline_codes`, `regulatory_framework`, `status`), authenticates all required staging accounts (and optional `REVOKED_USER` if configured), **verifies** pre-provisioned `public.organisation_memberships` rows without creating or altering memberships, saves snapshots atomically via 7-arg `save_workspace_with_audit` (skipping writes when checksum matches), executes `backfill_workspace_to_normalized` and `verify_normalized_parity`, and verifies stored DB row counts (`Northstar`: 3 surveys, 2,050 pax, 2,040 bags, 104 flights + complete manifest evidence, 3 devices, 3 calibrations; `Bluewing`: 1 survey, 80 pax).
 
 ```bash
 npm run staging:seed
 ```
 
 ### 5.2 Run Read-Only Staging Verification
-Starts a pre-verification database SHA-256 fingerprint, signs in all configured test accounts against Supabase Auth, verifies real DB memberships, sends valid full-signature direct PostgREST RPC probes (`verify_normalized_parity` and 7-arg `save_workspace_with_audit`), signs in via Express `/api/auth/login` (`HttpOnly` cookies), runs all 10 Express parity RBAC/cross-org checks + spoofing checks + RLS cross-org read checks + DB count/audit integrity checks, and verifies the post-verification database fingerprint is byte-identical.
+Starts a pre-verification database SHA-256 fingerprint, signs in all configured test accounts against Supabase Auth, verifies real DB memberships, sends valid full-signature direct PostgREST RPC probes (`verify_normalized_parity` and 7-arg `save_workspace_with_audit`) requiring **verified PostgreSQL SQLSTATE `42501` insufficient-privilege denial** (rejecting invalid-JWT `401`, unverified `401`/`403`, `PGRST202`, `400`, `404`, `500`, `200`, and network errors as `FAIL`), signs in via Express `/api/auth/login` (`HttpOnly` cookies), runs all 10 Express parity RBAC/cross-org checks + spoofing checks + RLS cross-org read checks + DB count/audit integrity checks, and verifies the post-verification database fingerprint is byte-identical.
 
 Start the staging Express server first on `STAGING_EXPRESS_BASE_URL`, then run:
 
@@ -138,12 +144,12 @@ npm run staging:verify
 
 Exit codes and result classifications:
 - **`PASS` (exit `0`)**: All required checks executed cleanly and passed (`FAIL = 0`, `BLOCKED = 0`).
-- **`FAIL` (exit `1`)**: One or more security, signature (`PGRST202`/400/404/200), auth, parity, spoofing, count, or read-only fingerprint assertions failed.
+- **`FAIL` (exit `1`)**: One or more security (`42501` verification, `PGRST202`/`PGRST301`/400/404/200), auth, parity, spoofing, count, or read-only fingerprint assertions failed.
 - **`BLOCKED` (exit `2`)**: Staging environment variables, account credentials, Express URL, or project guardrails are not configured/satisfied.
 - **`NOT RUN`**: Explicitly marked for unconfigured optional cases (e.g., optional `REVOKED_USER` omitted). Never treated as `PASS`.
 
 ### 5.3 Reset Mutable Staging Data Safely
-Clears only mutable workspace & normalized tables scoped strictly to `organisation_id IN ('org-northstar-staging', 'org-bluewing-staging')` via PostgREST `DELETE`. Does **not** execute `TRUNCATE` or destructive DDL, and preserves schema, migrations, `organisations`, `organisation_memberships`, and the append-only `audit_events` ledger.
+Clears only approved mutable workspace & normalized tables scoped strictly to `organisation_id IN ('org-northstar-staging', 'org-bluewing-staging')` via PostgREST `DELETE`. Does **not** execute `TRUNCATE` or destructive DDL, and preserves schema, applied migrations, `public.migration_history`, `public.organisations`, `public.organisation_memberships`, and the append-only `public.audit_events` ledger.
 
 Requires explicit confirmation flag:
 
@@ -159,8 +165,9 @@ Then re-run `npm run staging:seed`.
 
 | Symptom | Likely Cause | Resolution |
 |---|---|---|
-| `[STAGING * BLOCKED]` exit `2` | Missing `APP_ENV=staging`, `SUPABASE_URL`, keys, `ALLOWED_STAGING_PROJECT_REF`, `STAGING_EXPRESS_BASE_URL`, or account creds | Populate all required staging variables in `.env` and verify project ref |
+| `[STAGING * BLOCKED]` exit `2` | Missing `APP_ENV=staging`, `SUPABASE_URL`, keys, `ALLOWED_STAGING_PROJECT_REF`, `STAGING_EXPRESS_BASE_URL`, or required account creds | Populate all required staging variables in `.env` and verify project ref |
+| `[STAGING SEED FAIL]` missing/wrong membership | Pre-provisioned row in `public.organisation_memberships` is missing or has wrong org/role/status | Provision or correct the row as an authorised staging admin (do not expect `staging:seed` to create memberships) |
+| Direct RPC check fails on unverified `401`/`403` | Invalid/expired JWT (`PGRST301`), missing `42501` SQLSTATE, proxy error, or `GRANT EXECUTE` not revoked | Confirm valid auth tokens and inspect PostgreSQL privileges (`202612200003`) returning SQLSTATE `42501` |
 | Direct RPC check reports `PGRST202` / `404` | Migration `202612200003` not applied or PostgREST schema cache stale | Apply migrations 1–6 in order and run `NOTIFY pgrst, 'reload schema';` |
-| Auth verification fails on membership role/status | Missing or wrong `role`/`status` in `public.organisation_memberships` | Insert/update row with expected active role (`Administrator`, etc.) |
 | Express login returns `429` or `503` | Express server missing staging config or hit rate limit | Confirm Express runs with same staging `.env` and retry after window |
 | Read-only fingerprint mismatch | Concurrent writes during `staging:verify` | Run `staging:verify` against an idle staging DB after `staging:seed` completes |

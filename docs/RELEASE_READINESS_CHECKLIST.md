@@ -7,7 +7,7 @@
 
 ---
 
-## Stage Summary (F.1.0–F.2.1)
+## Stage Summary (F.1.0–F.2.2)
 
 | Stage | Scope | Status |
 |---|---|---|
@@ -21,6 +21,7 @@
 | **F.1.7** | Frozen install, full regression, TypeScript lint, production client/server builds, production HTTP server smoke test & byte-identical F2 SQL check | **DONE** |
 | **F.2** | Restricted `verify_normalized_parity` & `save_workspace_with_audit` (`service_role` only), publishable/secret key support, server-only approval transition validation, production audit deduplication (`migrate_embedded_audit_events_v2`), staging guardrails & two-org synthetic seed | **DONE & TESTED** (live DB execution BLOCKED) |
 | **F.2.1** | Repaired staging seed/verify/reset harness (`stagingHarness.ts`): valid 2-arg & 7-arg RPC payloads, strict `PGRST202`/400/404/200 failure classification, 7-role + Express `HttpOnly` cookie verification matrix, read-only DB SHA-256 fingerprint, schema-valid idempotent seed with separate Admin A/B actors, 104 complete flight manifests wired into Northstar sampling plan, and safe scoped `staging:reset` | **DONE & TESTED** (live remote Supabase execution BLOCKED — staging credentials not configured) |
+| **F.2.2** | Staging security & reset accuracy fixes: require SQLSTATE `42501` insufficient-privilege confirmation on direct RPC probes (rejecting unverified `401`/`403` and invalid-auth `401`), remove automatic membership creation from `staging:seed` (pre-provisioned verification only), and preserve `public.migration_history` during `staging:reset` | **DONE & TESTED** (live remote Supabase execution BLOCKED — staging credentials not configured) |
 
 ---
 
@@ -29,14 +30,14 @@
 | # | Requirement | Status | Evidence |
 |---|---|---|---|
 | 1 | Frozen-lockfile install reproducible | **PASS** | `bun install --frozen-lockfile` exited `0` |
-| 2 | Automated test suite | **PASS** | `bun run test` — **121 / 121** scenarios passing across 6 suites (`0` failed) |
+| 2 | Automated test suite | **PASS** | `bun run test` — **124 / 124** scenarios passing (`0` failed) |
 | 3 | TypeScript validation | **PASS** | `bun run lint` (`tsc --noEmit`) → **0 errors** |
 | 4 | Production frontend & backend builds | **PASS** | `bun run build` → `dist/` + `dist-server/server.mjs` |
 | 5 | Existing SQL migrations preserved byte-identical | **PASS** | All 6 SHA-256 checksums (`202612180001` through `202612200003`) verified unchanged |
 | 6 | Route-scoped payload enforcement | **PASS** | `/api/workspace` accepts 10,000-record payload (`200`) and rejects `>12 MB` (`413`); non-workspace routes reject `>256 KB` (`413`) |
-| 7 | Restricted RPC & endpoint authorization (`202612200003`) | **PASS** (local harness + SQL static) | Direct RPC `PGRST202`/400/404/200 fail strictly; Express HttpOnly cookie parity matrix + spoofing verified |
+| 7 | Restricted RPC & endpoint authorization (`202612200003`) | **PASS** (local harness + SQL static) | Direct RPC requires verified SQLSTATE `42501` insufficient-privilege denial (invalid-auth `401`, unverified `401`/`403`, `PGRST202`, `400`, `404`, `200`, network errors fail strictly); Express HttpOnly cookie parity matrix + spoofing verified |
 | 8 | Authoritative audit deduplication & zero client duplication | **PASS** | Production edits freeze embedded `AppState.auditEvents`; `migrate_embedded_audit_events_v2` deduplicates deterministically |
-| 9 | Staging guardrails, idempotent seed & read-only verify | **PASS** (local harness) | `staging:seed`, `staging:verify`, `staging:reset` cleanly separated; fail-closed exit `2` without staging config |
+| 9 | Staging guardrails, pre-provisioned membership verification, idempotent seed & safe reset | **PASS** (local harness) | `staging:seed` verifies pre-provisioned memberships without auto-creation; `staging:reset` preserves `migration_history`, `organisations`, memberships & `audit_events`; fail-closed exit `2` without staging config |
 | 10 | **Live Supabase Staging E2E (`npm run staging:seed && npm run staging:verify`)** | **BLOCKED — Credentials Not Configured** | Requires live EU Supabase staging `SUPABASE_URL`, keys, `ALLOWED_STAGING_PROJECT_REF`, `STAGING_EXPRESS_BASE_URL`, and 7 test role accounts |
 | 11 | **Physical Smart Station hardware integration** | **BLOCKED** | No physical scale/scanner hardware connected; UI remains explicitly labelled **Simulator Mode (Mode A / `1.4.2-sim`)** |
 | 12 | **50,000-record JSON snapshot storage** | **EXCLUDED** | Exceeds `12 MB` interim JSON cap (`413`); requires normalised PostgreSQL rollout (`202612200002`) |

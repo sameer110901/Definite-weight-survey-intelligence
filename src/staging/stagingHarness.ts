@@ -347,13 +347,13 @@ export function validateStagingConfig(
     const password = env[spec.passwordEnvVar] || '';
     if (email && password) {
       accounts[spec.key] = { spec, email, password };
-    } else if (mode === 'verify' && spec.required) {
+    } else if ((mode === 'verify' || mode === 'seed') && spec.required) {
       if (!email) missingEnvVars.push(spec.emailEnvVar);
       if (!password) missingEnvVars.push(spec.passwordEnvVar);
     }
   }
 
-  if (mode === 'verify') {
+  if (mode === 'verify' || mode === 'seed') {
     const missingRequiredAccounts = STAGING_ACCOUNT_SPECS.filter(
       (s) => s.required && !accounts[s.key]
     );
@@ -425,23 +425,42 @@ export function validateStagingConfig(
 
 /**
  * Strictly classifies a direct PostgREST RPC security probe response.
- * ONLY genuine permission/auth denial (401/403 without schema/arg/missing-RPC errors) passes.
- * Schema-cache misses (PGRST202), 400 invalid argument errors, 404s, 5xx errors, and 2xx
- * successes ALWAYS return FAIL so broken tests never masquerade as security passes.
+ * ONLY genuine PostgreSQL insufficient-privilege denial (HTTP 401/403 carrying verified
+ * SQLSTATE 42501 and explicit permission-denial wording, without invalid-auth or schema errors)
+ * passes. Invalid JWT/auth 401s, unverified 401/403s, schema misses (PGRST202), 400s, 404s,
+ * 5xx errors, and 2xx successes ALWAYS return FAIL.
  */
 export function classifyDirectRpcSecurityResponse(
   status: number,
   bodyText: string
 ): { status: 'PASS' | 'FAIL'; reason: string } {
-  const normalized = bodyText.toLowerCase();
-  const hasSchemaOrArgError =
-    normalized.includes('pgrst202') ||
-    normalized.includes('pgrst102') ||
-    normalized.includes('could not find the function') ||
-    normalized.includes('42883') ||
-    normalized.includes('22023') ||
-    normalized.includes('22p02') ||
-    normalized.includes('invalid input syntax');
+  let parsedCode = '';
+  let parsedMessage = '';
+  let parsedDetails = '';
+  let parsedHint = '';
+  let parsedError = '';
+
+  const trimmed = (bodyText || '').trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof obj.code === 'string') parsedCode = obj.code.trim();
+      if (typeof obj.message === 'string') parsedMessage = obj.message;
+      if (typeof obj.details === 'string') parsedDetails = obj.details;
+      if (typeof obj.hint === 'string') parsedHint = obj.hint;
+      if (typeof obj.error === 'string') parsedError = obj.error;
+      if (typeof obj.error_description === 'string' && !parsedMessage) {
+        parsedMessage = obj.error_description;
+      }
+    } catch {
+      // Fall back to raw text inspection below
+    }
+  }
+
+  const combinedText = [parsedCode, parsedMessage, parsedDetails, parsedHint, parsedError, trimmed]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
 
   if (status >= 200 && status < 300) {
     return {
@@ -449,40 +468,102 @@ export function classifyDirectRpcSecurityResponse(
       reason: `SECURITY BREACH: privileged RPC succeeded with HTTP ${status}.`,
     };
   }
+
+  const hasSchemaOrArgError =
+    parsedCode.toUpperCase() === 'PGRST202' ||
+    parsedCode.toUpperCase() === 'PGRST102' ||
+    parsedCode === '42883' ||
+    parsedCode === '22023' ||
+    parsedCode === '22P02' ||
+    combinedText.includes('pgrst202') ||
+    combinedText.includes('pgrst102') ||
+    combinedText.includes('could not find the function') ||
+    combinedText.includes('42883') ||
+    combinedText.includes('22023') ||
+    combinedText.includes('22p02') ||
+    combinedText.includes('invalid input syntax');
+
   if (hasSchemaOrArgError) {
     return {
       status: 'FAIL',
-      reason: `Invalid RPC signature, missing function, or bad payload (HTTP ${status}): ${bodyText.slice(0, 180)}`,
+      reason: `Invalid RPC signature, missing function, or bad payload (HTTP ${status}): ${trimmed.slice(0, 180)}`,
     };
   }
   if (status === 404) {
     return {
       status: 'FAIL',
-      reason: `RPC endpoint returned HTTP 404 (missing function or incorrect route): ${bodyText.slice(0, 180)}`,
+      reason: `RPC endpoint returned HTTP 404 (missing function or incorrect route): ${trimmed.slice(0, 180)}`,
     };
   }
   if (status === 400) {
     return {
       status: 'FAIL',
-      reason: `RPC rejected payload with HTTP 400 rather than permission denial: ${bodyText.slice(0, 180)}`,
+      reason: `RPC rejected payload with HTTP 400 rather than permission denial: ${trimmed.slice(0, 180)}`,
     };
   }
   if (status >= 500) {
     return {
       status: 'FAIL',
-      reason: `Unexpected server/database error HTTP ${status}: ${bodyText.slice(0, 180)}`,
+      reason: `Unexpected server/database error HTTP ${status}: ${trimmed.slice(0, 180)}`,
     };
   }
   if (status === 401 || status === 403) {
+    const hasInvalidAuthError =
+      parsedCode.toUpperCase() === 'PGRST301' ||
+      parsedCode.toUpperCase() === 'PGRST302' ||
+      combinedText.includes('pgrst301') ||
+      combinedText.includes('pgrst302') ||
+      combinedText.includes('bad_jwt') ||
+      combinedText.includes('invalid jwt') ||
+      combinedText.includes('jwt expired') ||
+      combinedText.includes('expired jwt') ||
+      combinedText.includes('invalid claim') ||
+      combinedText.includes('no api key') ||
+      combinedText.includes('invalid api key') ||
+      combinedText.includes('invalid_grant') ||
+      combinedText.includes('token is expired') ||
+      combinedText.includes('invalid token') ||
+      combinedText.includes('invalid signature') ||
+      combinedText.includes('jwserror') ||
+      combinedText.includes('invalid credentials') ||
+      combinedText.includes('authentication required');
+
+    if (hasInvalidAuthError) {
+      return {
+        status: 'FAIL',
+        reason: `Authentication/credential failure rather than PostgreSQL privilege denial (HTTP ${status}): ${trimmed.slice(0, 180)}`,
+      };
+    }
+
+    const hasSqlState42501 =
+      parsedCode === '42501' || /\b42501\b/.test(combinedText);
+
+    const hasPermissionDenialMessage =
+      (combinedText.includes('permission denied') ||
+        combinedText.includes('insufficient privilege') ||
+        combinedText.includes('insufficient_privilege') ||
+        combinedText.includes('access denied') ||
+        combinedText.includes('must be owner') ||
+        combinedText.includes('direct client execution') ||
+        combinedText.includes('is prohibited')) &&
+      !combinedText.includes('row-level security');
+
+    if (hasSqlState42501 && hasPermissionDenialMessage) {
+      return {
+        status: 'PASS',
+        reason: `Verified PostgreSQL SQLSTATE 42501 insufficient-privilege denial with HTTP ${status}.`,
+      };
+    }
+
     return {
-      status: 'PASS',
-      reason: `Permission denied cleanly with HTTP ${status}.`,
+      status: 'FAIL',
+      reason: `Unverified HTTP ${status} response (missing PostgreSQL SQLSTATE 42501 with insufficient-privilege denial): ${trimmed.slice(0, 180) || '<empty body>'}`,
     };
   }
 
   return {
     status: 'FAIL',
-    reason: `Unexpected HTTP ${status} response: ${bodyText.slice(0, 180)}`,
+    reason: `Unexpected HTTP ${status} response: ${trimmed.slice(0, 180)}`,
   };
 }
 
@@ -590,10 +671,17 @@ export async function signInSupabaseStagingUser(
         `Cross-org isolation violation in test setup: ${cred.spec.key} (${userId}) also holds active membership in ${otherOrg}.`
       );
     }
-  } else if (targetRow.status === 'active') {
-    throw new Error(
-      `Expected ${cred.spec.key} (${userId}) to have non-active/revoked membership, but status is 'active'.`
-    );
+  } else {
+    if (targetRow.status !== 'revoked') {
+      throw new Error(
+        `Expected '${cred.spec.label}' (${userId}) in '${cred.spec.organisationId}' to have status='revoked', but found '${targetRow.status}'.`
+      );
+    }
+    if (targetRow.role !== cred.spec.expectedRole) {
+      throw new Error(
+        `Expected '${cred.spec.label}' (${userId}) to have role='${cred.spec.expectedRole}', but found '${targetRow.role}'.`
+      );
+    }
   }
 
   return {
@@ -740,12 +828,14 @@ export async function computeDatabaseStateFingerprint(
   return { digestSha256, tableSummaries };
 }
 
-async function ensureSeedAccountMembership(
+async function verifySeedAccountMembership(
   config: SupabaseServerConfig,
   cred: AccountCredential,
   fetchImpl: typeof fetch
 ): Promise<{ userId: string }> {
   if (!config.url) throw new Error('SUPABASE_URL is required.');
+  const expectedStatus = cred.spec.expectActive ? 'active' : 'revoked';
+
   const authRes = await fetchImpl(`${config.url}/auth/v1/token?grant_type=password`, {
     method: 'POST',
     headers: buildSupabasePublicHeaders(config),
@@ -753,55 +843,58 @@ async function ensureSeedAccountMembership(
   });
   if (!authRes.ok) {
     throw new Error(
-      `Failed authenticating staging account ${cred.spec.key} during seed (HTTP ${authRes.status}).`
+      `Failed authenticating staging account '${cred.spec.label}' (${cred.spec.key}) during seed (HTTP ${authRes.status}).`
     );
   }
   const body = (await authRes.json()) as { user?: { id?: string } };
   const userId = body.user?.id || '';
   if (!UUID_REGEX.test(userId)) {
-    throw new Error(`Invalid UUID returned for staging account ${cred.spec.key}.`);
+    throw new Error(
+      `Invalid UUID returned for staging account '${cred.spec.label}' (${cred.spec.key}).`
+    );
   }
 
   const privHeaders = buildSupabasePrivilegedHeaders(config);
   const checkRes = await fetchImpl(
     `${config.url}/rest/v1/organisation_memberships?user_id=eq.${encodeURIComponent(
       userId
-    )}&organisation_id=eq.${encodeURIComponent(cred.spec.organisationId)}&select=role,status`,
+    )}&select=organisation_id,role,status`,
     { method: 'GET', headers: privHeaders }
   );
   if (!checkRes.ok) {
     throw new Error(
-      `Failed checking membership for ${cred.spec.key} (HTTP ${checkRes.status}).`
+      `Failed querying organisation_memberships for '${cred.spec.label}' (${cred.spec.key}) (HTTP ${checkRes.status}).`
     );
   }
-  const existing = (await checkRes.json()) as Array<{ role: string; status: string }>;
+  const rows = (await checkRes.json()) as Array<{
+    organisation_id: string;
+    role: string;
+    status: string;
+  }>;
 
-  if (existing.length === 0) {
-    const insertRes = await fetchImpl(`${config.url}/rest/v1/organisation_memberships`, {
-      method: 'POST',
-      headers: { ...privHeaders, Prefer: 'return=minimal' },
-      body: JSON.stringify([
-        {
-          user_id: userId,
-          organisation_id: cred.spec.organisationId,
-          role: cred.spec.expectedRole,
-          status: cred.spec.expectActive ? 'active' : 'revoked',
-        },
-      ]),
-    });
-    if (!insertRes.ok) {
+  const targetRow = rows.find((r) => r.organisation_id === cred.spec.organisationId);
+  if (!targetRow) {
+    throw new Error(
+      `Missing pre-provisioned membership for '${cred.spec.label}' (${userId}): expected organisation='${cred.spec.organisationId}', role='${cred.spec.expectedRole}', status='${expectedStatus}'. Staging seed never auto-creates memberships; provision the required membership before running staging:seed.`
+    );
+  }
+
+  if (targetRow.role !== cred.spec.expectedRole || targetRow.status !== expectedStatus) {
+    throw new Error(
+      `Incorrect membership for '${cred.spec.label}' (${userId}) in '${cred.spec.organisationId}': actual role='${targetRow.role}', status='${targetRow.status}'; expected organisation='${cred.spec.organisationId}', role='${cred.spec.expectedRole}', status='${expectedStatus}'.`
+    );
+  }
+
+  if (cred.spec.expectActive) {
+    const otherOrg =
+      cred.spec.organisationId === NORTHSTAR_ORG_ID ? BLUEWING_ORG_ID : NORTHSTAR_ORG_ID;
+    const crossOrgRow = rows.find(
+      (r) => r.organisation_id === otherOrg && r.status === 'active'
+    );
+    if (crossOrgRow) {
       throw new Error(
-        `Failed creating organisation_memberships row for ${cred.spec.key} (HTTP ${insertRes.status}): ${await insertRes.text()}`
+        `Cross-org membership conflict for '${cred.spec.label}' (${userId}): unexpected active membership in '${otherOrg}' (role='${crossOrgRow.role}'); expected active membership only in '${cred.spec.organisationId}' (role='${cred.spec.expectedRole}', status='${expectedStatus}').`
       );
-    }
-  } else {
-    const row = existing[0];
-    if (cred.spec.expectActive) {
-      if (row.role !== cred.spec.expectedRole || row.status !== 'active') {
-        throw new Error(
-          `Existing membership conflict for ${cred.spec.key}: DB has role='${row.role}', status='${row.status}', expected role='${cred.spec.expectedRole}', status='active'.`
-        );
-      }
     }
   }
 
@@ -852,13 +945,13 @@ export async function runStagingSeed(deps: StagingHarnessDeps = {}): Promise<Sta
     }
   }
 
-  // 2. Verify / ensure memberships for any configured staging accounts & resolve Admin A / Admin B UUIDs
+  // 2. Verify pre-provisioned memberships strictly (never auto-create/modify) & resolve Admin A / Admin B UUIDs
   const resolvedAccountUuids: Partial<Record<StagingAccountKey, string>> = {};
   for (const spec of STAGING_ACCOUNT_SPECS) {
     const cred = validation.accounts[spec.key];
     if (!cred) continue;
     try {
-      const { userId } = await ensureSeedAccountMembership(config, cred, fetchImpl);
+      const { userId } = await verifySeedAccountMembership(config, cred, fetchImpl);
       resolvedAccountUuids[spec.key] = userId;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1904,7 +1997,7 @@ export async function runStagingReset(
   const orgScopeFilter = `organisation_id=in.(${STAGING_ORG_IDS.join(',')})`;
 
   // Scoped deletes in child-to-parent dependency order across mutable tables only.
-  // Never TRUNCATE; preserves schema, migrations, organisations, memberships, and append-only audit_events.
+  // Never TRUNCATE; preserves schema, applied migrations, migration_history, organisations, memberships, and append-only audit_events.
   const mutableTables = [
     'legacy_audit_event_mappings',
     'audit_migration_state',
@@ -1918,13 +2011,12 @@ export async function runStagingReset(
     'surveys',
     'workspace_snapshots',
     'station_telemetry_events',
-    'migration_history',
   ];
 
   logger.log(
     `[STAGING RESET] Scoped cleanup on project ${config.supabaseProjectRef} for organisations [${STAGING_ORG_IDS.join(
       ', '
-    )}] (preserving schema, migrations, memberships, and append-only audit_events).`
+    )}] (preserving schema, applied migrations, migration_history, organisations, memberships, and append-only audit_events).`
   );
 
   const clearedTables: StagingResetReport['clearedTables'] = [];
@@ -1957,6 +2049,7 @@ export async function runStagingReset(
 
   const preservedNotice = [
     'Schema and applied migrations preserved intact.',
+    'public.migration_history preserved intact.',
     'public.organisations and public.organisation_memberships preserved.',
     'public.audit_events append-only ledger preserved (no TRUNCATE or destructive DDL executed).',
   ];
