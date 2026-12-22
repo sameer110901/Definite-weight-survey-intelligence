@@ -1,13 +1,13 @@
-# Release Readiness & Stage F / F.1 Sign-Off Checklist
+# Release Readiness & Stage F / F.1 / F.2 Sign-Off Checklist
 
 **Application:** Definite Weight — Survey Intelligence Engine  
-**Baseline Date:** 2026-12-20  
+**Baseline Date:** 2026-12-21  
 **Regulatory Reference:** EASA Easy Access Rules for Air Operations, Revision 24 (March 2026) — AMC2 / GM2 / GM3 CAT.POL.MAB.100(e), plus Commission Implementing Regulation (EU) 2026/2758 scope check (Dec 2026)  
-**Important Notice:** This software produces traceable survey evidence and calculations. It does **not** claim official EASA approval, certification, GDPR compliance, live Supabase execution verification, 50,000-record JSON snapshot readiness, or physical Smart Station hardware validation.
+**Important Notice:** This software produces traceable survey evidence and calculations. It does **not** claim official EASA approval, certification, GDPR compliance, live remote Supabase execution verification, 50,000-record JSON snapshot readiness, or physical Smart Station hardware validation.
 
 ---
 
-## Stage F.1 Summary (F.1.0–F.1.7)
+## Stage Summary (F.1.0–F.2.1)
 
 | Stage | Scope | Status |
 |---|---|---|
@@ -18,8 +18,9 @@
 | **F.1.4** | Canonical flight-instance cluster keys (`date::flight::route::dir`), unmerged missing flight IDs, baggage clustering & verified complete-manifest 84th-percentile M/F ratio evidence | **DONE & TESTED** |
 | **F.1.5** | Explicit `AircraftCategory` (`aeroplane` / `helicopter` / `other` / `unknown`) gating revised standard masses while allowing descriptive stats, UI prompts & PDF/report notices | **DONE & TESTED** |
 | **F.1.6** | `12 MB` interim `/api/workspace*` cap (`~10k` records), `256 KB` cap on general `/api/*`, additive 10-table PostgreSQL schema + backfill/parity SQL (`202612200002`), `PerSurveyCalculationCache`, chunked CSV parser, async PDF export job & regulatory register UI | **DONE & TESTED** (live DB execution BLOCKED) |
-| **F.1.7** | Frozen install, full 106-test regression, TypeScript lint, production client/server builds, production HTTP server smoke test & byte-identical F2 SQL check | **DONE** |
-| **F.2** | Restricted `verify_normalized_parity` & `save_workspace_with_audit` (`service_role` only), publishable/secret key support, server-only approval transition validation, production audit deduplication (`migrate_embedded_audit_events_v2` & UI sync), staging guardrails & two-org synthetic seed | **DONE & TESTED** (live Supabase DB execution pending staging credentials) |
+| **F.1.7** | Frozen install, full regression, TypeScript lint, production client/server builds, production HTTP server smoke test & byte-identical F2 SQL check | **DONE** |
+| **F.2** | Restricted `verify_normalized_parity` & `save_workspace_with_audit` (`service_role` only), publishable/secret key support, server-only approval transition validation, production audit deduplication (`migrate_embedded_audit_events_v2`), staging guardrails & two-org synthetic seed | **DONE & TESTED** (live DB execution BLOCKED) |
+| **F.2.1** | Repaired staging seed/verify/reset harness (`stagingHarness.ts`): valid 2-arg & 7-arg RPC payloads, strict `PGRST202`/400/404/200 failure classification, 7-role + Express `HttpOnly` cookie verification matrix, read-only DB SHA-256 fingerprint, schema-valid idempotent seed with separate Admin A/B actors, 104 complete flight manifests wired into Northstar sampling plan, and safe scoped `staging:reset` | **DONE & TESTED** (live remote Supabase execution BLOCKED — staging credentials not configured) |
 
 ---
 
@@ -27,16 +28,16 @@
 
 | # | Requirement | Status | Evidence |
 |---|---|---|---|
-| 1 | Frozen-lockfile install reproducible | **PASS** | `bun install --frozen-lockfile` / `npm ci` exited `0` |
-| 2 | Automated test suite | **PASS** | `bun run test` (all 106 baseline scenarios + Stage F.2 security/deduplication/staging suites passed) |
+| 1 | Frozen-lockfile install reproducible | **PASS** | `bun install --frozen-lockfile` exited `0` |
+| 2 | Automated test suite | **PASS** | `bun run test` — **121 / 121** scenarios passing across 6 suites (`0` failed) |
 | 3 | TypeScript validation | **PASS** | `bun run lint` (`tsc --noEmit`) → **0 errors** |
 | 4 | Production frontend & backend builds | **PASS** | `bun run build` → `dist/` + `dist-server/server.mjs` |
-| 5 | `202612190001_stage_f2_rbac_and_audit_hardening.sql` preserved | **PASS** | SHA-256 `c973e11f27ff5420016b2306446c0c94d834f95361f83b2f1065bfebf18e0b02` preserved byte-identical |
-| 6 | Route-scoped payload enforcement | **PASS** | `/api/workspace` accepts 10,000-record (~5–9 MB) payload (`200`) and rejects `>12 MB` (`413`); non-workspace routes reject `>256 KB` (`413`) |
-| 7 | Restricted RPC & endpoint authorization (`202612200003`) | **PASS** (local/SQL static) | `verify_normalized_parity(text)` dropped; privileged RPCs restricted to `service_role`; `POST /api/admin/workspaces/verify-normalized-parity` matrix verified |
-| 8 | Authoritative audit deduplication & zero client duplication | **PASS** | Production edits freeze embedded `AppState.auditEvents`; `migrate_embedded_audit_events_v2` deduplicates exact/deterministic matches and stops repeated migration banners |
-| 9 | Staging guardrails & modern key format | **PASS** | Supports `SUPABASE_PUBLISHABLE_KEY` / `sb_secret_*`, blocks leaked `VITE_*` secrets, blocks staging->prod project ref |
-| 10 | **Live Supabase Staging E2E (`npm run staging:seed && npm run staging:verify`)** | **BLOCKED — Credentials Not Configured** | Requires live EU Supabase staging `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, and test role accounts |
+| 5 | Existing SQL migrations preserved byte-identical | **PASS** | All 6 SHA-256 checksums (`202612180001` through `202612200003`) verified unchanged |
+| 6 | Route-scoped payload enforcement | **PASS** | `/api/workspace` accepts 10,000-record payload (`200`) and rejects `>12 MB` (`413`); non-workspace routes reject `>256 KB` (`413`) |
+| 7 | Restricted RPC & endpoint authorization (`202612200003`) | **PASS** (local harness + SQL static) | Direct RPC `PGRST202`/400/404/200 fail strictly; Express HttpOnly cookie parity matrix + spoofing verified |
+| 8 | Authoritative audit deduplication & zero client duplication | **PASS** | Production edits freeze embedded `AppState.auditEvents`; `migrate_embedded_audit_events_v2` deduplicates deterministically |
+| 9 | Staging guardrails, idempotent seed & read-only verify | **PASS** (local harness) | `staging:seed`, `staging:verify`, `staging:reset` cleanly separated; fail-closed exit `2` without staging config |
+| 10 | **Live Supabase Staging E2E (`npm run staging:seed && npm run staging:verify`)** | **BLOCKED — Credentials Not Configured** | Requires live EU Supabase staging `SUPABASE_URL`, keys, `ALLOWED_STAGING_PROJECT_REF`, `STAGING_EXPRESS_BASE_URL`, and 7 test role accounts |
 | 11 | **Physical Smart Station hardware integration** | **BLOCKED** | No physical scale/scanner hardware connected; UI remains explicitly labelled **Simulator Mode (Mode A / `1.4.2-sim`)** |
 | 12 | **50,000-record JSON snapshot storage** | **EXCLUDED** | Exceeds `12 MB` interim JSON cap (`413`); requires normalised PostgreSQL rollout (`202612200002`) |
 
@@ -45,22 +46,18 @@
 ## SQL Migrations (Order of Application)
 1. `supabase/migrations/202612180001_initial_schema.sql`
 2. `supabase/migrations/202612180002_phase2_security_hardening.sql`
-3. `supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql` *(untouched)*
+3. `supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql` *(immutable)*
 4. `supabase/migrations/202612200001_stage_f1_authoritative_audit.sql`
 5. `supabase/migrations/202612200002_stage_f1_normalized_tables.sql`
-6. `supabase/migrations/202612200003_stage_f2_security_and_audit_hardening.sql`
+6. `supabase/migrations/202612200003_stage_f2_security_and_audit_hardening.sql` *(immutable)*
 
 ---
 
 ## Required Server Configuration
-- `APP_ENV` (`staging` or `production`)
-- `SUPABASE_URL` (HTTPS origin)
-- `SUPABASE_PUBLISHABLE_KEY` (or legacy `SUPABASE_ANON_KEY`)
-- `SUPABASE_SECRET_KEY` (or legacy `SUPABASE_SERVICE_ROLE_KEY`; server-only, never exposed to Vite/browser)
-- `SUPABASE_PROJECT_REF`, `ALLOWED_STAGING_PROJECT_REF`, `PROHIBITED_PRODUCTION_PROJECT_REF`
-- `SMART_STATION_INGEST_API_KEY` *(min 16 chars; legacy single-key fallback when registry is empty)*
-- `SMART_STATION_REGISTRY_JSON` *(recommended for multi-tenant deployments: `{ "<stationId>": { "organisationId": "<orgId>", "apiKey": "<secret>" } }`)*
-- `TELEMETRY_ORGANISATION_ID` *(optional fallback for single-org legacy deployments)*
+- `APP_ENV` (`staging` or `production`), `SUPABASE_URL`, `SUPABASE_PROJECT_REF`, `ALLOWED_STAGING_PROJECT_REF`, `PROHIBITED_PRODUCTION_PROJECT_REF`
+- `SUPABASE_PUBLISHABLE_KEY` (or `SUPABASE_ANON_KEY`), `SUPABASE_SECRET_KEY` (or `SUPABASE_SERVICE_ROLE_KEY`; server-only)
+- `STAGING_EXPRESS_BASE_URL`, `STAGING_SEED_ADMIN_A_UUID`, `STAGING_SEED_ADMIN_B_UUID`, and 7 staging account email/password pairs (see `.env.example` & `docs/STAGING_ENVIRONMENT_SETUP.md`)
+- `SMART_STATION_INGEST_API_KEY` *(min 16 chars)*, `SMART_STATION_REGISTRY_JSON`, `TELEMETRY_ORGANISATION_ID`
 
 ---
 
@@ -69,9 +66,3 @@
 2. **Normalised Cutover (>10,000 Records):** Complete read/write cutover to paginated normalised endpoints backed by `202612200002_stage_f1_normalized_tables.sql`.
 3. **Physical Hardware Acceptance:** Validate physical weighing equipment against `/api/v1/stations/*`.
 4. **Regulatory & Privacy Sign-Off:** Obtain airline Quality/Compliance & DPIA sign-off before live passenger collection.
-
-## Rollback Runbook
-- **Application code:** Restore `.aistudio/backups/stage_f2_0_baseline.tar.gz` (or revert commit) and rebuild.
-- **Browser demo workspace:** Restore exported backup JSON via **Settings → Restore Backup JSON**.
-- **Cloud database:** Stage F.2 schema (`audit_migration_state`, `legacy_audit_event_mappings`) is additive; `workspace_snapshots.revision` and `audit_events` remain append-only.
-

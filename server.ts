@@ -125,7 +125,7 @@ export function createServerApp(
   const probeLimiter = new FixedWindowRateLimiter(20, 60_000);
   const ingestLimiter = new FixedWindowRateLimiter(240, 60_000);
   const workspaceLimiter = new FixedWindowRateLimiter(60, 60_000);
-  const authLimiter = new FixedWindowRateLimiter(20, 60_000);
+  const authLimiter = new FixedWindowRateLimiter(60, 60_000);
 
   const telemetryQueue = options.onTelemetryPersist
     ? new TelemetryPersistenceQueue(options.onTelemetryPersist, options.telemetryRetryOptions)

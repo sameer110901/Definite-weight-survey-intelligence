@@ -1,21 +1,22 @@
 # Database Security Testing & Baseline Verification Record
 
 **Application:** Definite Weight — Survey Intelligence Engine  
-**Stage:** Stage F.2 (Database Security Hardening, Authoritative Audit Deduplication & Staging Readiness)  
-**Date Recorded:** 2026-12-20  
+**Stages:** Stage F.2 & Stage F.2.1 (Database Security Hardening, Audit Deduplication & Staging Harness Repair)  
+**Date Recorded:** 2026-12-21  
 
 ---
 
 ## 1. Part A — Protected Baseline Verification & SQL Checksums
 
-### 1.1 Baseline Backup & Original Suite
+### 1.1 Baseline Backup & Automated Suite
 - **Recoverable Baseline Backup:** `.aistudio/backups/stage_f2_0_baseline.tar.gz`
-- **Baseline Test Suite Run (`bun run test`):** `106 / 106` passing (`0` failed) prior to Stage F.2 edits
-- **Baseline TypeScript Lint (`bun run lint`):** `0` errors
-- **Baseline Build (`bun run build`):** Passed (`vite build` + `esbuild server.ts`)
+- **Original Pre-F.2 Baseline Suite:** `106 / 106` passing (`0` failed)
+- **Stage F.2.1 Automated Suite (`bun run test`):** `121 / 121` passing (`0` failed) across 6 suites (`engine`, `regulatory`, `station`, `evidencePackage`, `stationGateway`, `supabaseWorkspace`, `localMigration`, `orgSwitchController`, `stagingHarness`)
+- **TypeScript Lint (`bun run lint`):** `0` errors
+- **Production Build (`bun run build`):** Passed (`vite build` + `esbuild server.ts`)
 
-### 1.2 Immutable Baseline Migration Checksums (SHA-256)
-All pre-existing migrations are preserved untouched. Every Stage F.2 database change is implemented via additive forward migrations.
+### 1.2 Immutable SQL Migration Checksums (SHA-256 — Verified Unmodified)
+All six existing migrations remain untouched byte-for-byte across Stage F.2.1.
 
 | Migration File | Status | SHA-256 Checksum |
 |---|---|---|
@@ -24,55 +25,46 @@ All pre-existing migrations are preserved untouched. Every Stage F.2 database ch
 | `supabase/migrations/202612190001_stage_f2_rbac_and_audit_hardening.sql` | Unmodified *(verified)* | `c973e11f27ff5420016b2306446c0c94d834f95361f83b2f1065bfebf18e0b02` |
 | `supabase/migrations/202612200001_stage_f1_authoritative_audit.sql` | Unmodified | `6cd9fd4485262dc992ec0e35def6eebe0a7beadbd953d4238548141cfea1a87a` |
 | `supabase/migrations/202612200002_stage_f1_normalized_tables.sql` | Unmodified | `b62cbc4663c49e00c8b6b8b2608dc41ad10f6c043d020b0eac5c82b5f5b562f9` |
+| `supabase/migrations/202612200003_stage_f2_security_and_audit_hardening.sql` | Unmodified *(verified)* | `2218ff5bd71b8477d28f926921c126293e75afbf2271b5035b6642c14c8263ec` |
 
-### 1.3 Additive Stage F.2 Migration Summary
-- **New Migration:** `supabase/migrations/202612200003_stage_f2_security_and_audit_hardening.sql`
-- **Functions Restricted / Added:**
-  - `public.verify_normalized_parity(text)` -> Revoked from `PUBLIC`, `anon`, `authenticated` and dropped so no unverified 1-argument overload exists.
-  - `public.verify_normalized_parity(text, uuid)` -> Created `SECURITY DEFINER`, `SET search_path = public`, restricted exclusively to `service_role`; validates requester UUID, active organisation existence, active membership in target organisation, and `Administrator` / `Survey Manager` role; performs deterministic count, mass-sum, canonical MD5 checksum, duplicate/missing ID, and cross-table FK parity checks; returns `'PASS' | 'FAIL' | 'INCOMPLETE' | 'REVIEW REQUIRED'`.
-  - `public.save_workspace_with_audit(text, bigint, jsonb, integer, text, uuid, jsonb)` -> Revoked from `PUBLIC`, `anon`, `authenticated`; granted only to `service_role`; strengthened with active organisation check, schema version check, server-derived role verification, section-level RBAC, duplicate audit ID rejection, approval role check, and transactional rollback on any failure.
-  - `public.save_workspace_snapshot_optimistic(text, bigint, jsonb, integer, text, uuid)` -> Revoked from `PUBLIC`, `anon`, `authenticated`; granted only to `service_role` so no alternate authenticated write RPC bypasses server audit derivation.
-  - `public.migrate_embedded_audit_events(text)` -> Revoked from `PUBLIC`, `anon`, `authenticated`; granted only to `service_role`.
-  - `public.migrate_embedded_audit_events_v2(text, uuid)` -> Created `SECURITY DEFINER`, `SET search_path = public`, restricted exclusively to `service_role`; validates active `Administrator` / `Survey Manager` requester, locks migration state row per organisation, uses exact-ID and unique deterministic matching, preserves ambiguous historical entries as `legacy_unverified` (`needs_review`), and records `audit_migration_state` + `legacy_audit_event_mappings`.
-- **New Tables & Indexes:**
-  - `public.audit_migration_state` (RLS select-only for active members; writes server-only via migration RPC)
-  - `public.legacy_audit_event_mappings` (RLS select-only for active members; `UNIQUE (organisation_id, legacy_event_id)` + FK to `audit_events`)
+### 1.3 Additive Stage F.2 Migration Summary (`202612200003`)
+- `public.verify_normalized_parity(text)` -> Revoked from `PUBLIC`, `anon`, `authenticated` and dropped.
+- `public.verify_normalized_parity(p_organisation_id text, p_requester_id uuid)` -> `SECURITY DEFINER`, `SET search_path = public`, granted exclusively to `service_role`; validates requester UUID, active organisation existence, active membership in target org, and `Administrator` / `Survey Manager` role.
+- `public.save_workspace_with_audit(text, bigint, jsonb, integer, text, uuid, jsonb)` -> Restricted to `service_role`, validates org/schema/membership/section RBAC/duplicate audit IDs/approval transitions atomically.
+- `public.save_workspace_snapshot_optimistic`, `public.migrate_embedded_audit_events`, `public.migrate_embedded_audit_events_v2`, `public.backfill_workspace_to_normalized` -> Restricted exclusively to `service_role`.
+- `public.audit_migration_state` & `public.legacy_audit_event_mappings` -> RLS select-only for active org members; deterministic idempotent mapping.
 
 ---
 
-## 2. Security Verification Matrix
+## 2. Stage F.2.1 Staging Harness & Security Verification Matrix
 
-> **Honest Status Boundary:** Local Express/RBAC/SQL-privilege-static tests pass locally (`bun run test`). Live Supabase PostgREST/PostgreSQL execution requires real staging credentials (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`) and running `npm run staging:verify` against the staging database.
+> **Honest Status Boundary:** Local unit tests, simulated Supabase PostgREST/Auth tests, and real Express `HttpOnly` cookie session tests in `src/staging/stagingHarness.test.ts` pass (`PASS`). Live remote Supabase staging verification (`npm run staging:seed`, `npm run staging:verify`, `npm run staging:reset`) remains **BLOCKED** in this workspace because live staging credentials (`SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `ALLOWED_STAGING_PROJECT_REF`, and the 7 staging test accounts) are not configured.
 
-### 2.1 Parity Verification (`POST /api/admin/workspaces/verify-normalized-parity` & `verify_normalized_parity`)
+### 2.1 Direct PostgREST RPC & Express Parity Matrix
 
-| Test Case | Expected Result | Local Verification | Live Supabase Verification |
+| Test Case | Expected Result | Automated Harness (`stagingHarness.test.ts`) | Live Supabase Staging (`npm run staging:verify`) |
 |---|---|---|---|
-| Admin A → Organisation A | `200 OK` (Allowed) | Automated HTTP + RBAC test (`PASS`) | Run via staging verification script |
-| Admin A → Organisation B | `403 Forbidden` (Denied) | Automated HTTP + RBAC test (`PASS`) | Run via staging verification script |
-| Survey Manager A → Organisation A | `200 OK` (Allowed) | Automated HTTP + RBAC test (`PASS`) | Run via staging verification script |
-| Data Collector A → Organisation A | `403 Forbidden` (Denied) | Automated HTTP + RBAC test (`PASS`) | Run via staging verification script |
-| Data Analyst A → Organisation A | `403 Forbidden` (Denied) | Automated HTTP + RBAC test (`PASS`) | Run via staging verification script |
-| Reviewer A → Organisation A | `403 Forbidden` (Denied) | Automated HTTP + RBAC test (`PASS`) | Run via staging verification script |
-| Unauthenticated user | `401 Unauthorized` (Denied) | Automated HTTP test (`PASS`) | Run via staging verification script |
-| Direct authenticated PostgREST RPC call | PostgreSQL permission denied (`401`/`403`) | SQL migration static privilege verification (`PASS`) | Run via staging verification script (`anon` + all role JWTs) |
-| Revoked / inactive membership | `403 Forbidden` (Denied) | Automated HTTP test (`PASS`) | Run via staging verification script |
+| Direct PostgREST RPC `verify_normalized_parity(p_organisation_id, p_requester_id)` (`anon` + all 7 role JWTs) | HTTP `401`/`403` permission denial (`PGRST202`/`400`/`404`/`500`/`200` strictly treated as `FAIL`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Direct PostgREST RPC 7-arg `save_workspace_with_audit(...)` (`anon` + all 7 role JWTs) | HTTP `401`/`403` permission denial (`PGRST202`/`400`/`404`/`500`/`200` strictly treated as `FAIL`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Admin A → Organisation A (`POST /api/admin/workspaces/verify-normalized-parity` via HttpOnly cookie) | `200 OK` (`organisationId = org-northstar-staging`, `parityPassed = true`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Admin A → Organisation B (`POST /api/admin/workspaces/verify-normalized-parity`) | `403 Forbidden` (Cross-org denied) | `PASS` | `BLOCKED` (staging credentials required) |
+| Admin B → Organisation B (`POST /api/admin/workspaces/verify-normalized-parity`) | `200 OK` (`organisationId = org-bluewing-staging`, `parityPassed = true`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Admin B → Organisation A (`POST /api/admin/workspaces/verify-normalized-parity`) | `403 Forbidden` (Cross-org denied) | `PASS` | `BLOCKED` (staging credentials required) |
+| Survey Manager A → Organisation A | `200 OK` (`parityPassed = true`) | `PASS` | `BLOCKED` (staging credentials required) |
+| Data Collector A → Organisation A | `403 Forbidden` | `PASS` | `BLOCKED` (staging credentials required) |
+| Data Analyst A → Organisation A | `403 Forbidden` | `PASS` | `BLOCKED` (staging credentials required) |
+| Reviewer A → Organisation A | `403 Forbidden` | `PASS` | `BLOCKED` (staging credentials required) |
+| Revoked user → Organisation A *(optional)* | `403 Forbidden` | `PASS` | `BLOCKED` (optional account) |
+| Unauthenticated caller → Organisation A | `401 Unauthorized` | `PASS` | `BLOCKED` (staging credentials required) |
+| Spoofed `requesterId`, `role`, `actorId`, `updatedBy` | `403 Forbidden` | `PASS` | `BLOCKED` (staging credentials required) |
+| PostgREST RLS cross-org read isolation (`Admin A` -> Bluewing, `Collector B` -> Northstar) | `200 OK` with `0` rows | `PASS` | `BLOCKED` (staging credentials required) |
 
-### 2.2 Workspace Write & Server-Derived Audit (`save_workspace_with_audit` & `PUT /api/workspace`)
+### 2.2 Seed Integrity, Read-Only Verify & Safe Reset Controls
 
-| Test Case | Expected Result | Local Verification | Live Supabase Verification |
+| Check | Expected Behaviour | Automated Harness (`stagingHarness.test.ts`) | Live Supabase Staging |
 |---|---|---|---|
-| Direct PostgREST RPC call (`anon`, Collector, Analyst, Admin, Reviewer JWT) | Permission denied across all roles | SQL migration static privilege verification (`PASS`) | Run via staging verification script |
-| Spoofed `auditContext` (`Survey Approved` without transition or wrong role) | Rejected (`403 Forbidden`) | Automated Express test (`PASS`) | Covered by live Express endpoint checks |
-| Server-derived audit on create/edit/exclude/approve | Transactional PostgreSQL commit with exact server-derived actor/role/events | Automated backend + HTTP test (`PASS`) | Verified after live staging save operations |
-| Simulated audit insert failure | Entire workspace update rolls back cleanly | Automated backend rollback test (`PASS`) | PostgreSQL transactional DDL verified |
-
-### 2.3 Authoritative Audit Deduplication & API Key Security
-
-| Check | Expected Result | Local Verification | Live Supabase Verification |
-|---|---|---|---|
-| Production `OrgSwitchController.applyLocalEdit` | Does not append client `AUD-*` events to snapshot | Automated test (`PASS`) | Run staging UI journey |
-| Legacy audit matching (`exact_id`, `deterministic_key`, `ambiguous_needs_review`) | Deduplicates exact/unique matches, flags ambiguity, prevents re-run duplicates | Automated backend test (`PASS`) | Run `migrate_embedded_audit_events_v2` via `/api/audit-events/migrate-legacy` |
-| Modern `SUPABASE_PUBLISHABLE_KEY` / `sb_secret_*` headers & `VITE_*` secret check | Non-JWT `sb_secret_*` omits Bearer header; `VITE_SUPABASE_SECRET_KEY` fails startup | Automated test (`PASS`) | Verified via `npm run staging:verify` |
-| Two-airline synthetic staging dataset (`Northstar` + `Bluewing`) | >= 2,000 pax, >= 2,000 bags, >= 100 complete flights, zero PII | Automated dataset test (`PASS`) | Run `npm run staging:seed` when live credentials are configured |
-
+| `npm run staging:seed` org schema & actors | Sends `airline_codes`/`regulatory_framework`/`status` (no `iata_code`), uses separate `Admin A` & `Admin B` UUIDs, saves via 7-arg `save_workspace_with_audit`, fails fast on errors | `PASS` | `BLOCKED` (staging credentials required) |
+| Repeated `npm run staging:seed` idempotency | Skips snapshot write when checksum matches; zero duplicate audit events | `PASS` | `BLOCKED` (staging credentials required) |
+| `npm run staging:verify` strict read-only guarantee | Zero DB mutations; before & after SHA-256 DB fingerprints match | `PASS` | `BLOCKED` (staging credentials required) |
+| `npm run staging:reset -- --confirm-staging-reset` | Refuses non-staging / unconfirmed runs; deletes scoped strictly to staging orgs on mutable tables; preserves schema, memberships & `audit_events` | `PASS` | `BLOCKED` (staging credentials required) |
+| Authoritative legacy audit deduplication | Production edits freeze embedded `auditEvents`; `migrate_embedded_audit_events_v2` deduplicates deterministic matches | `PASS` | `BLOCKED` (staging credentials required) |

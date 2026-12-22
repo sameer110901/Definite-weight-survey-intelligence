@@ -1103,24 +1103,39 @@ export function readSupabaseServerConfig(
       : 'none';
 
   const rawAppEnv = (env.APP_ENV || '').trim().toLowerCase();
+  const rawNodeEnv = (env.NODE_ENV || '').trim().toLowerCase();
   const appEnv: AppEnvironmentKind =
     rawAppEnv === 'staging' || rawAppEnv === 'production' || rawAppEnv === 'local' || rawAppEnv === 'demo'
       ? rawAppEnv
+      : rawNodeEnv === 'staging'
+      ? 'staging'
       : configured
-      ? env.NODE_ENV === 'production'
+      ? rawNodeEnv === 'production'
         ? 'production'
         : 'local'
       : 'demo';
 
-  const supabaseProjectRef = extractSupabaseProjectRef(normalizedUrl, env.SUPABASE_PROJECT_REF);
+  const urlProjectRef = extractSupabaseProjectRef(normalizedUrl);
+  const explicitProjectRefRaw = (env.SUPABASE_PROJECT_REF || '').trim().toLowerCase();
+  const explicitProjectRef =
+    explicitProjectRefRaw && isConfiguredSecret(explicitProjectRefRaw) ? explicitProjectRefRaw : null;
+  const supabaseProjectRef = urlProjectRef || explicitProjectRef;
   const allowedStagingRef = (env.ALLOWED_STAGING_PROJECT_REF || '').trim().toLowerCase() || null;
   const prohibitedProdRef = (env.PROHIBITED_PRODUCTION_PROJECT_REF || '').trim().toLowerCase() || null;
 
   let stagingGuardrailOk = true;
   let stagingGuardrailError: string | null = null;
 
-  if (appEnv === 'staging') {
-    if (prohibitedProdRef && supabaseProjectRef && supabaseProjectRef === prohibitedProdRef) {
+  if (urlProjectRef && explicitProjectRef && urlProjectRef !== explicitProjectRef) {
+    stagingGuardrailOk = false;
+    stagingGuardrailError =
+      `Environment safety block: SUPABASE_PROJECT_REF (${explicitProjectRef}) does not match project ref in SUPABASE_URL (${urlProjectRef}).`;
+  } else if (appEnv === 'staging') {
+    if (
+      prohibitedProdRef &&
+      ((urlProjectRef && urlProjectRef === prohibitedProdRef) ||
+        (explicitProjectRef && explicitProjectRef === prohibitedProdRef))
+    ) {
       stagingGuardrailOk = false;
       stagingGuardrailError =
         'Environment safety block: APP_ENV=staging refuses to connect to PROHIBITED_PRODUCTION_PROJECT_REF.';
@@ -1208,8 +1223,9 @@ export function validateStartupEnvironment(
   const rawSupabaseUrl = (env.SUPABASE_URL || '').trim();
   const anonKey = (env.SUPABASE_PUBLISHABLE_KEY || env.SUPABASE_ANON_KEY || '').trim();
   const serviceKey = (env.SUPABASE_SECRET_KEY || env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const config = readSupabaseServerConfig(env);
+
   if (rawSupabaseUrl) {
-    const config = readSupabaseServerConfig(env);
     if (!config.urlValid && config.urlError) {
       errors.push(config.urlError);
     }
@@ -1225,6 +1241,11 @@ export function validateStartupEnvironment(
     if (!config.stagingGuardrailOk && config.stagingGuardrailError) {
       errors.push(config.stagingGuardrailError);
     }
+    if (config.appEnv === 'staging' && !config.allowedStagingProjectRef) {
+      warnings.push(
+        'APP_ENV=staging is set without ALLOWED_STAGING_PROJECT_REF; set ALLOWED_STAGING_PROJECT_REF to lock staging operations to the intended project.'
+      );
+    }
     if (env.SUPABASE_ALLOW_INSECURE_HTTP === 'true' && env.NODE_ENV === 'production') {
       warnings.push(
         'SUPABASE_ALLOW_INSECURE_HTTP=true is enabled in production; HTTPS is required for live airline deployments.'
@@ -1233,6 +1254,10 @@ export function validateStartupEnvironment(
   } else if (anonKey || serviceKey) {
     warnings.push(
       'Supabase key is set without SUPABASE_URL; central storage remains unconfigured (HTTP 503).'
+    );
+  } else if (config.appEnv === 'staging') {
+    warnings.push(
+      'APP_ENV=staging is active without SUPABASE_URL; /api/workspace routes fail closed (HTTP 503) without silent fallback.'
     );
   }
 

@@ -44,10 +44,14 @@ export interface SyntheticStagingDataset {
     payload: AppState;
   }>;
   summary: {
+    northstarSurveyCount: number;
     northstarPaxCount: number;
     northstarBaggageCount: number;
     northstarFlightCount: number;
+    northstarDeviceCount: number;
+    northstarCalibrationCount: number;
     northstarLegacyAuditCount: number;
+    bluewingSurveyCount: number;
     bluewingPaxCount: number;
     bluewingBaggageCount: number;
   };
@@ -523,6 +527,22 @@ export function buildTwoOrgSyntheticStagingDataset(): SyntheticStagingDataset {
           dateWindow: '2026-10-01 to 2026-12-20',
         },
       ],
+      allAdultRatioConfig: {
+        mode: 'alternative_custom',
+        evidenceType: 'complete_flight_manifest',
+        representativeFlightCount: manifestRows.length,
+        observed84thPercentileMalePct: 62.5,
+        customMaleSharePct: 62.5,
+        customFemaleSharePct: 37.5,
+        evidenceSourceRef: 'STAGING-NS-MANIFEST-2026-WINTER',
+        justificationNote: 'Synthetic staging complete 104-flight passenger manifest ratio evidence.',
+        importedFlightRecords: manifestRows,
+        importedSourceName: 'northstar_staging_104_flights.csv',
+        importedAt: '2026-11-22T12:00:00Z',
+        reviewerValidated: true,
+        reviewerName: 'Staging Validation Reviewer',
+        validatedAt: '2026-11-22T12:00:00Z',
+      },
       updatedAt: '2026-10-01T09:00:00Z',
     },
   };
@@ -912,10 +932,14 @@ export function buildTwoOrgSyntheticStagingDataset(): SyntheticStagingDataset {
       },
     ],
     summary: {
+      northstarSurveyCount: northstarSurveys.length,
       northstarPaxCount: northstarPax.length,
       northstarBaggageCount: northstarBags.length,
       northstarFlightCount: northstarFlights.length,
+      northstarDeviceCount: northstarDevices.length,
+      northstarCalibrationCount: northstarPayload.calibrationRecords.length,
       northstarLegacyAuditCount: northstarLegacyAudit.length,
+      bluewingSurveyCount: bluewingPayload.surveys.length,
       bluewingPaxCount: bluewingPax.length,
       bluewingBaggageCount: 0,
     },
